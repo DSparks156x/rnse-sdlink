@@ -203,7 +203,7 @@ static int auto_damage(const uint8_t *cur, const uint8_t *prev, int stride, int 
 
 /* link-capacity control channel: lines "<bytes_per_s>" or "cap <bytes_per_s>" ('#' comments), last complete line wins,
  * polled once per frame.  FIFO / pipe fd / appended-to file; a file that shrinks is re-read from the start. */
-typedef struct { int fd; off_t off; char buf[256]; int n; int key; } linkctl_t;
+typedef struct { int fd; off_t off; char buf[256]; int n; int key; int fmt; } linkctl_t;
 static double linkctl_poll(linkctl_t *c) {
     double v = 0; char tmp[512]; ssize_t r; struct stat st;
     if (c->fd < 0) return 0;
@@ -217,6 +217,7 @@ static double linkctl_poll(linkctl_t *c) {
                 char *p = c->buf, *e2; double x; c->buf[c->n] = 0; c->n = 0;
                 while (*p == ' ' || *p == '\t') p++;
                 if (!strncmp(p, "key", 3)) { c->key = 1; continue; }   /* link lost video: next frame is a key */
+                if (!strncmp(p, "fmt", 3)) { int f_ = atoi(p + 3); if (f_ == 1 || f_ == 2) c->fmt = f_; continue; } /* negotiated stream fmt (1 = RNV3, 2 = RNV4) */
                 if (!strncmp(p, "cap", 3)) p += 3;
                 x = strtod(p, &e2);
                 if (e2 != p && x > 0) v = x;
@@ -240,7 +241,7 @@ int main(int argc, char **argv) {
     uint8_t *frame, *prevframe = NULL, *yuy, *rgb, *go, *gc, **all = NULL; size_t fsz; int nall = 0, fn;
     double ttot = 0, tmax = 0, tph[8] = {0}; long long tbytes = 0; double *bytes_hist = NULL; int nh = 0, cap_h = 0;
     double s_p666 = 0, s_p666c = 0, s_py = 0, s_vs = 0, s_vc = 0, s_vf = 0, min_p666c = 99, min_py = 99, cycmax = 0;
-    rnv2enc *e; linkctl_t lc = {-1, 0, {0}, 0, 0}; const char *ghostp = NULL; ghost_t gh;
+    rnv2enc *e; linkctl_t lc = {-1, 0, {0}, 0, 0, 0}; const char *ghostp = NULL; ghost_t gh;
     struct timespec cpu0, cpu1; double tdmg = 0;
     int refill = 0, srcticks = 1; double simsf = 0, sim_t = 0, sim_free = 0, sim_fin[4096], sim_b[4096], tw = 0; int sim_h = 0, sim_n = 0; /* --refill */
     rnv2enc_default_params(&p);
@@ -297,6 +298,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--fastrefine")) p.fast_refine = atoi(ARG);
         else if (!strcmp(a, "--sfbudget")) p.sf_budget = atof(ARG);
         else if (!strcmp(a, "--r3")) p.r3 = atoi(ARG);
+        else if (!strcmp(a, "--r4")) p.r4 = atoi(ARG);
         else if (!strcmp(a, "--fill")) p.fill_gap = atoi(ARG);
         else if (!strcmp(a, "--rctol")) p.rc_tol = atof(ARG);
         else if (!strcmp(a, "--btclmin")) p.btc_lmin = atof(ARG);
@@ -386,7 +388,7 @@ int main(int argc, char **argv) {
         if (fd) { char line[8192]; if (fgets(line, sizeof line, fd)) nd = parse_damage(line, dr, 64); }
         else if (autod) { nd = auto_damage(cur, fn ? prevframe : NULL, stride, bpp_of(fmt), dr); }
         td1 = now_ms() - td0;
-        { double cv = linkctl_poll(&lc); if (cv > 0) rnv2enc_set_linkcap(e, cv); }
+        { double cv = linkctl_poll(&lc); if (cv > 0) rnv2enc_set_linkcap(e, cv); if (lc.fmt) { rnv2enc_set_r4(e, lc.fmt >= 2); lc.fmt = 0; } }
         { /* keyint: frames from a file; real time (keyint/60 s) from a pipe, where a still screen delivers few frames and a key must still come */
             static int since = 0; static double tk = 0; double tn = now_ms(); int live = !strcmp(in, "-"), due; static int deferred = 0;
             if (!tk) tk = tn;

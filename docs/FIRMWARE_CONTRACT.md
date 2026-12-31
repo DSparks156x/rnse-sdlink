@@ -47,7 +47,7 @@ encoder/avlink could not feed or an older decoder could not play: the superframe
 (`video_fmt`) or the RNV bitstream. Raise `SDL_STREAM_FMT_MIN` only when the decoder drops an older format. The Pi side lists what it
 sends in `pi/avlink/rnse_ver.h` (`AVL_FMT_MIN/MAX`, same numbers) and streams only a format in both ranges. `mkmodule.py` writes the
 pair into header +0x9C (so an updater can read it before installing) and checks it; `tvauto` announces it at every run start
-(`docs/PROTOCOL.md` 4.5). History: 1 = superframe v1, audio_fmt 1, video_fmt 2 (RNV2/RNV3 frames), 2026-11-10.
+(`docs/PROTOCOL.md` 4.5). History: 1 = superframe v1, audio_fmt 1, video_fmt 2 (RNV2/RNV3 frames), 2026-11-10; 2 = adds RNV4 (`R4`) video frames (4-byte-aligned Stream-3 strips, shared LAT8/LAT4 corners, fast BTC2/BTC4).
 
 The firmware's disc container lists this module with an allocation of the whole sector. Its pre-install check sums the full
 allocation, which is why the tail is zero and not FF. A disc install and a field write therefore leave the same 128 KiB.

@@ -126,6 +126,13 @@ def main():
     check('no version announced' in e and 'assuming stream fmt 1' in e, 'avlink says no version announced, assumes fmt 1')
     check(f.get('RNSE_ANNOUNCED') == '0' and f.get('STREAM_FMT') == '1', 'rnse file: not announced, STREAM_FMT=1')
 
+    print('[hs] accept fmt 2: unit fmt 1-2 -> STREAM_FMT=2, avlink tells encoder fmt 2 + key')
+    rc, h, e, f, keys = run(av, hl, LIVE + ['--announce', '1:2'], ['--stats', '1'], a.out, 'accept2', keyctl=True)
+    check('HS accept fmt 2' in h, 'unit sees accept, chosen fmt 2 (%s)' % next((l for l in h.splitlines() if l.startswith('HS ')), '-'))
+    check(served(h) >= 60, 'unit then reads the stream (%d superframes in 3 s)' % served(h))
+    check(f.get('RNSE_ANNOUNCED') == '1' and f.get('STREAM_FMT') == '2', 'rnse file: announced, STREAM_FMT=2')
+    check('fmt 2\nkey\n' in keys, 'avlink switches encoder to fmt 2 + key on --keyctl (%r)' % keys)
+
     print('%s: handshake end to end, %d failure(s)' % ('PASS' if not fails else 'FAIL', fails))
     sys.exit(1 if fails else 0)
 

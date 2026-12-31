@@ -234,8 +234,10 @@ static uint32_t rd32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | (p[1] <
 /* decode one frame; returns pointer to the new front buffer */
 /* R3 shares its syntax with R2 except the mode code and the new modes */
 static uint8_t *r3_decode(rnv_dec *d, const uint8_t *f, uint32_t len);
+static uint8_t *r4_decode(rnv_dec *d, const uint8_t *f, uint32_t len);
 uint8_t *rnv_decode(rnv_dec *d, const uint8_t *f, uint32_t len) {
     if (f[0] == 'R' && f[1] == '3') return r3_decode(d, f, len);
+    if (f[0] == 'R' && f[1] == '4') return r4_decode(d, f, len);
     uint8_t *ref = d->buf[d->cur ^ 1], *cur = d->buf[d->cur];
     int qp = f[4], step, blk = 0, mvx = 0, mvy = 0, fy = 128, fu = 128, fv = 128;
     uint32_t l0 = rd32(f + 8), l1 = rd32(f + 12), l2 = rd32(f + 16), l3 = rd32(f + 20);
@@ -412,6 +414,143 @@ static uint8_t *r3_decode(rnv_dec *d, const uint8_t *f, uint32_t len) {
             store_planar(cur, x0, y0, y, u, v);
             d->prevmode[blk] = (uint8_t)mode; blk++;
             continue;
+        }
+        if (mode != MC) { cbp = huff_dec(&s0, &HBL); cbp |= huff_dec(&s0, &HBC) << 4; }
+        if (mode == MC || mode == MCR) {
+            mvx += br_se(&s1); mvy += br_se(&s1);
+            mc_block(pred, ref, x0, y0, mvx, mvy);
+        } else if (mode == ZRES) {
+            const uint8_t *row = ref + y0 * STRIDE + 2 * x0; int r;
+            for (r = 0; r < 8; r++, row += STRIDE) memcpy(pred + 4 * r, row, 16);
+        } else {
+            uint32_t o;
+            fy += br_se(&s1); fu += br_se(&s1); fv += br_se(&s1);
+            o = PACK(fy, fu, fy, fv);
+            for (i = 0; i < 32; i++) pred[i] = o;
+        }
+        if (cbp) {
+            for (i = 0; i < 8; i++) if (cbp & (1 << i)) decode_sb(&s2, step, res[i], i >= 4);
+            add_res_store(cur, x0, y0, pred, cbp, res);
+        } else store_block(cur, x0, y0, pred);
+        d->prevmode[blk] = (uint8_t)mode;
+        blk++;
+    }
+    d->cur ^= 1;
+    return cur;
+}
+
+static void r4_store_words(uint8_t *cur, int x0, int y0, const uint32_t wd[32]) {
+    int r_, x_;
+    for (r_ = 0; r_ < 8; r_++) {
+        uint8_t *row_ = cur + (y0 + r_) * STRIDE + 2 * x0;
+        for (x_ = 0; x_ < 4; x_++) {
+            uint32_t v_ = wd[4 * r_ + x_];
+            row_[4 * x_] = (uint8_t)(v_ >> 24); row_[4 * x_ + 1] = (uint8_t)(v_ >> 16);
+            row_[4 * x_ + 2] = (uint8_t)(v_ >> 8); row_[4 * x_ + 3] = (uint8_t)v_;
+        }
+    }
+}
+
+static uint8_t *r4_decode(rnv_dec *d, const uint8_t *f, uint32_t len) {
+    uint8_t *ref = d->buf[d->cur ^ 1], *cur = d->buf[d->cur];
+    int qp = f[4], step, blk = 0, mvx = 0, mvy = 0, fy = 128, fu = 128, fv = 128, dith = f[5] & 1;
+    uint32_t l0 = rd32(f + 8), l1 = rd32(f + 12), l2 = rd32(f + 16), l3 = rd32(f + 20);
+    const uint8_t *s3 = f + 24 + l0 + l1 + l2;
+    br_t s0, s1, s2; uint32_t pred[32]; int32_t res[8][16];
+    uint32_t crn_w[BW + 1], rgt0 = 0, rgt1 = 0; uint8_t rowm[BW + 2]; int lm = 0, tl = 0, i;
+    (void)len;
+    memset(rowm, 0, sizeof rowm); memset(crn_w, 0, sizeof crn_w);
+    step = QSTEP2[qp];
+    br_init(&s0, f + 24, l0); br_init(&s1, f + 24 + l0, l1); br_init(&s2, f + 24 + l0 + l1, l2);
+    ST.bits += 8 * (24 + l0 + l1 + l2 + l3);
+    while (blk < NB) {
+        int run = (int)br_ue(&s0), e = blk + run, mode, cbp = 0, x0, y0, bx, by;
+        for (; blk < e; blk++) {
+            int ax = (blk % BW) * 8, ay = (blk / BW) * 8, bx_ = blk % BW;
+            ST.blk[SKIP]++;
+            tl = rowm[bx_]; rowm[bx_] = 0; lm = 0;
+            if (d->prevmode[blk] != SKIP) {
+                int r; ST.skipcopy++;
+                for (r = 0; r < 8; r++) memcpy(cur + (ay + r) * STRIDE + 2 * ax, ref + (ay + r) * STRIDE + 2 * ax, 16);
+            }
+            d->prevmode[blk] = SKIP; d->mode[blk] = SKIP;
+        }
+        if (blk >= NB) break;
+        bx = blk % BW; by = blk / BW; x0 = bx * 8; y0 = by * 8;
+        if (!bx) { lm = 0; tl = 0; }
+        /* MC 00, MCR 010, ZRES 011, INTRA 100, LAT8 1010, LAT4 1011, BTC4 110, BTC2 1110, RAW 1111 */
+        { int c = (int)br_get(&s0, 2);
+          if (c == 0) mode = MC;
+          else if (c == 1) mode = br_get(&s0, 1) ? ZRES : MCR;
+          else if (c == 2) { if (br_get(&s0, 1)) mode = br_get(&s0, 1) ? M_LAT4 : M_LAT8; else mode = INTRA; }
+          else { if (!br_get(&s0, 1)) mode = M_BTC4; else mode = br_get(&s0, 1) ? RAW : M_BTC2; } }
+        if (mode == RAW) {
+            int K = 1 + (int)br_ue(&s0), k_, r;
+            for (k_ = 0; k_ < K; k_++) {
+                int cx = (bx + k_) * 8;
+                ST.blk[RAW]++;
+                for (r = 0; r < 8; r++, s3 += 16) memcpy(cur + (y0 + r) * STRIDE + 2 * cx, s3, 16);
+                d->prevmode[blk + k_] = RAW; d->mode[blk + k_] = RAW;
+            }
+            tl = rowm[bx + K - 1];
+            for (k_ = 0; k_ < K; k_++) rowm[bx + k_] = 0;
+            lm = 0; blk += K; continue;
+        }
+        if (mode == M_LAT8 || mode == M_LAT4) {
+            int is4 = (mode == M_LAT4), K = 1 + (int)br_ue(&s0), k_;
+            int kL = (bx > 0 && lm), kTL = kL || rowm[bx] || (bx > 0 && tl);
+            uint32_t P0 = kL ? rgt0 : kTL ? crn_w[bx] : (s3 += 4, rd32(s3 - 4));
+            uint32_t P2 = kL ? rgt1 : (s3 += 4, rd32(s3 - 4));
+            for (k_ = 0; k_ < K; k_++) {
+                int bx_ = bx + k_, cx = bx_ * 8;
+                uint32_t P1 = (rowm[bx_] | rowm[bx_ + 1]) ? crn_w[bx_ + 1] : (s3 += 4, rd32(s3 - 4));
+                uint32_t P3, r_[3][4], wd[32];
+                ST.blk[mode]++;
+                if (!is4) {
+                    uint32_t ae[3][2]; int ii;
+                    P3 = rd32(s3); s3 += 4;
+                    ae[0][0] = P0; ae[0][1] = P1; ae[2][0] = P2; ae[2][1] = P3; ae[1][0] = LV_U(P0, P2); ae[1][1] = LV_U(P1, P3);
+                    for (ii = 0; ii < 3; ii++) { uint32_t A = ae[ii][0], E = ae[ii][1], m = LV_D(A, E); r_[ii][0] = A; r_[ii][1] = LV_U(A, m); r_[ii][2] = m; r_[ii][3] = LV_U(m, E); }
+                } else {
+                    const uint32_t CM = 0x00FF00FFu;
+                    uint32_t W0 = rd32(s3), W1 = rd32(s3 + 4); uint32_t L_[3][3]; int ii;
+                    s3 += 8;
+                    P3 = (W0 & 0xFFFF00FFu) | ((W0 >> 16) & 0x0000FF00u);
+                    { uint32_t C01 = LV_U(P0, P1) & CM, C21 = LV_U(P2, P3) & CM, C10 = LV_U(P0, P2) & CM, C12 = LV_U(P1, P3) & CM, C11 = LV_U(C10, C12);
+                      L_[0][0] = P0; L_[0][1] = LAT_YW(W1 >> 24) | C01; L_[0][2] = P1;
+                      L_[1][0] = LAT_YW((W1 >> 16) & 0xFFu) | C10; L_[1][1] = LAT_YW((W0 >> 8) & 0xFFu) | C11; L_[1][2] = LAT_YW((W1 >> 8) & 0xFFu) | C12;
+                      L_[2][0] = P2; L_[2][1] = LAT_YW(W1 & 0xFFu) | C21; L_[2][2] = P3; }
+                    for (ii = 0; ii < 3; ii++) { uint32_t a = L_[ii][0], m = L_[ii][1], e_ = L_[ii][2]; r_[ii][0] = a; r_[ii][1] = LV_U(a, m); r_[ii][2] = m; r_[ii][3] = LV_U(m, e_); }
+                }
+                lat_finish(r_, dith, wd);
+                r4_store_words(cur, cx, y0, wd);
+                crn_w[bx_] = P2; P0 = P1; P2 = P3;
+                d->prevmode[blk + k_] = (uint8_t)mode; d->mode[blk + k_] = (uint8_t)mode;
+            }
+            crn_w[bx + K] = P2; rgt0 = P0; rgt1 = P2;
+            tl = rowm[bx + K - 1];
+            for (k_ = 0; k_ < K; k_++) rowm[bx + k_] = 1;
+            lm = 1; blk += K; continue;
+        }
+        ST.blk[mode]++;
+        d->mode[blk] = (uint8_t)mode;
+        tl = rowm[bx]; rowm[bx] = 0; lm = 0;
+        if (mode == M_BTC4 || mode == M_BTC2) {
+            uint32_t W0 = rd32(s3), W1 = rd32(s3 + 4);
+            int btc[6] = {(int)(W0 >> 24), (int)(W1 >> 24), (int)((W0 >> 16) & 0xFFu), (int)((W1 >> 16) & 0xFFu), (int)(W0 & 0xFFu), (int)(W1 & 0xFFu)};
+            uint8_t y[8][8], u[8][4], v[8][4]; int r, x;
+            s3 += 8;
+            if (mode == M_BTC4) {
+                int Y[4], U[7], V[7];
+                btc4_y(btc[0], btc[1], Y); btc4_c(btc[2], btc[3], U); btc4_c(btc[4], btc[5], V);
+                for (r = 0; r < 8; r++) { unsigned bits = (unsigned)s3[2 * r] << 8 | s3[2 * r + 1]; for (x = 0; x < 4; x++) { int a = (bits >> (14 - 4 * x)) & 3, b = (bits >> (12 - 4 * x)) & 3; y[r][2 * x] = (uint8_t)Y[a]; y[r][2 * x + 1] = (uint8_t)Y[b]; u[r][x] = (uint8_t)U[a + b]; v[r][x] = (uint8_t)V[a + b]; } }
+                s3 += 16;
+            } else {
+                for (r = 0; r < 8; r++) for (x = 0; x < 4; x++) { int a = (s3[r] >> (7 - 2 * x)) & 1, b = (s3[r] >> (6 - 2 * x)) & 1, s = a + b; y[r][2 * x] = (uint8_t)btc[a]; y[r][2 * x + 1] = (uint8_t)btc[b]; u[r][x] = (uint8_t)btc2_c(btc[2], btc[3], s); v[r][x] = (uint8_t)btc2_c(btc[4], btc[5], s); }
+                s3 += 8;
+            }
+            store_planar(cur, x0, y0, y, u, v);
+            d->prevmode[blk] = (uint8_t)mode; blk++; continue;
         }
         if (mode != MC) { cbp = huff_dec(&s0, &HBL); cbp |= huff_dec(&s0, &HBC) << 4; }
         if (mode == MC || mode == MCR) {

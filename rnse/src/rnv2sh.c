@@ -350,6 +350,7 @@ enum { M_LAT8 = 6, M_LAT4, M_LAT2, M_BTC4, M_BTC2 };
 #define RNV3_QC2 2
 #define LAT_DITH_BASE 2
 #include "rnv3_sh.inc"
+#include "rnv4_sh.inc"
 #endif
 /* ------------------------------------------------------------------ frame */
 static rnv_u32 rd32(const rnv_u8 *p) { return ((rnv_u32)p[0] << 24) | ((rnv_u32)p[1] << 16) | ((rnv_u32)p[2] << 8) | p[3]; }
@@ -384,19 +385,26 @@ int DECODE_FN(rnv_state *s, const rnv_u8 *f, rnv_u32 len)
 #if RNV_FAST
     rnv_s32 lvt[2 * RNV_LVMAX + 2];
     rnv_win W;
-    int r3 = 0, lm = 0, tl = 0; r3local z;
+    int r3 = 0, r4 = 0, lm = 0, tl = 0; r3local z;
+    rnv_u32 r4rgt[2];
 #endif
 
     if (len < 24) return fail(s, RNV_E_LEN, 0);
 #if RNV_FAST
-    if (f[0] != 'R' || (f[1] != '2' && f[1] != '3')) return fail(s, RNV_E_MAGIC, 0);
+    if (f[0] != 'R' || (f[1] != '2' && f[1] != '3' && f[1] != '4')) return fail(s, RNV_E_MAGIC, 0);
     r3 = f[1] == '3';
+    r4 = f[1] == '4';
     if (r3) {
         int a_, b_;
         z.q4 = f[6] & 15; z.q2a = f[6] >> 4; z.q2b = f[7] & 15; z.q4c = f[7] >> 4; z.dith = f[5] & 1;
         if (!z.q4 || !z.q2a || !z.q2b || !z.q4c) return fail(s, RNV_E_LEN, 0);
         for (a_ = 0; a_ < 3; a_++) for (b_ = 0; b_ < 3; b_++) z.last[a_][b_] = 128;
         for (a_ = 0; a_ < 6; a_++) z.btc[a_] = 128;
+        for (a_ = 0; a_ < RNV_BW + 2; a_++) s->rowm[a_] = 0;
+    } else if (r4) {
+        int a_;
+        z.dith = f[5] & 1;
+        r4rgt[0] = r4rgt[1] = 0;
         for (a_ = 0; a_ < RNV_BW + 2; a_++) s->rowm[a_] = 0;
     }
 #else
@@ -406,6 +414,9 @@ int DECODE_FN(rnv_state *s, const rnv_u8 *f, rnv_u32 len)
     if (qp > 51) return fail(s, RNV_E_QP, 0);
     l0 = rd32(f + 8); l1 = rd32(f + 12); l2 = rd32(f + 16); l3 = rd32(f + 20);
     if (l0 > len || l1 > len || l2 > len || l3 > len || 24 + l0 + l1 + l2 + l3 > len) return fail(s, RNV_E_LEN, 0);
+#if RNV_FAST
+    if (r4 && (((l0 + l1 + l2) & 3u) || (l3 & 3u))) return fail(s, RNV_E_LEN, 0);
+#endif
     step = rnv_qstep()[qp];
     cur = s->buf[s->cur];
     ref = s->buf[s->last];
@@ -429,7 +440,7 @@ int DECODE_FN(rnv_state *s, const rnv_u8 *f, rnv_u32 len)
         while (run--) {                                   /* skipped blocks: copy only if changed recently */
             int a = age[blk];
 #if RNV_FAST
-            if (r3) { int bx_ = x0 >> 3; tl = s->rowm[bx_]; s->rowm[bx_] = 0; lm = 0; }
+            if (r3 | r4) { int bx_ = x0 >> 3; tl = s->rowm[bx_]; s->rowm[bx_] = 0; lm = 0; }
 #endif
             if (a < sat) {
                 if (RNV_PF && !(x0 & 8)) { int r; for (r = 0; r < 8; r++) PF(ref + off + 32 + r * S); }
@@ -441,7 +452,71 @@ int DECODE_FN(rnv_state *s, const rnv_u8 *f, rnv_u32 len)
         if (blk >= RNV_NB) break;
         if (p0 > e0) BAD(RNV_E_OVERRUN);
 #if RNV_FAST
-        if (r3) {
+        if (r4) {
+            rnv_u32 v_ = peek32(w0, p0) >> 28; /* MC 00, MCR 010, ZRES 011, INTRA 100, LAT8 1010, LAT4 1011, BTC4 110, BTC2 1110, RAW 1111 */
+            int bx_ = x0 >> 3;
+            if (!bx_) { lm = 0; tl = 0; }
+            if (v_ < 4) { mode = MC; p0 += 2; }
+            else if (v_ < 6) { mode = MCR; p0 += 3; }
+            else if (v_ < 8) { mode = ZRES; p0 += 3; }
+            else if (v_ < 10) { mode = INTRA; p0 += 3; }
+            else if (v_ == 10 || v_ == 11) {
+                int is4 = (v_ == 11), kL, kTL, all_top = 1, need_w = 0, i_;
+                rnv_u32 K;
+                p0 += 4;
+                K = 1 + ue(w0, &p0, &bad);
+                if (bad || K > (rnv_u32)(RNV_BW - bx_)) BAD(RNV_E_RUN);
+                kL = (bx_ > 0 && lm);
+                kTL = kL || s->rowm[bx_] || (bx_ > 0 && tl);
+                if (!kL) need_w += 1 + (!kTL);
+                for (i_ = 0; i_ < (int)K; i_++) {
+                    if (!(s->rowm[bx_ + i_] | s->rowm[bx_ + i_ + 1])) { all_top = 0; need_w++; }
+                    need_w += is4 ? 2 : 1;
+                }
+                if ((rnv_u32)(s3e - s3) < (rnv_u32)need_w * 4u) BAD(RNV_E_RAW);
+                if (!kL) {
+                    r4rgt[0] = kTL ? s->crn_w[bx_] : (s3 += 4, LDW(s3 - 4));
+                    r4rgt[1] = LDW(s3); s3 += 4;
+                }
+                {
+                    int bxk = bx_ | ((int)K << 8) | (all_top << 16);
+                    if (is4) s3 = z.dith ? r4_lat4_strip_d(cur + off, s, s3, r4rgt, bxk) : r4_lat4_strip_n(cur + off, s, s3, r4rgt, bxk);
+                    else     s3 = z.dith ? r4_lat8_strip_d(cur + off, s, s3, r4rgt, bxk) : r4_lat8_strip_n(cur + off, s, s3, r4rgt, bxk);
+                }
+                tl = s->rowm[bx_ + (int)K - 1];
+                for (i_ = 0; i_ < (int)K; i_++) { s->rowm[bx_ + i_] = 1; age[blk + i_] = 0; }
+                lm = 1;
+                blk += (int)K; x0 += (int)K * 8; off += (int)K * 16;
+                if (x0 == RNV_W) { x0 = 0; y0 += 8; off += 7 * S; }
+                continue;
+            } else if (v_ < 14) {
+                p0 += 3;
+                if (s3e - s3 < 24) BAD(RNV_E_RAW);
+                r4_btc4_block(cur + off, s3); s3 += 24;
+                tl = s->rowm[bx_]; s->rowm[bx_] = 0; lm = 0;
+                age[blk] = 0; ADV(); continue;
+            } else if (v_ == 14) {
+                p0 += 4;
+                if (s3e - s3 < 16) BAD(RNV_E_RAW);
+                r4_btc2_block(cur + off, s3); s3 += 16;
+                tl = s->rowm[bx_]; s->rowm[bx_] = 0; lm = 0;
+                age[blk] = 0; ADV(); continue;
+            } else {
+                rnv_u32 K; int i_;
+                p0 += 4;
+                K = 1 + ue(w0, &p0, &bad);
+                if (bad || K > (rnv_u32)(RNV_BW - bx_)) BAD(RNV_E_RUN);
+                if ((rnv_u32)(s3e - s3) < K * 128u) BAD(RNV_E_RAW);
+                s3 = r4_raw_strip(cur + off, s3, (int)K);
+                tl = s->rowm[bx_ + (int)K - 1];
+                for (i_ = 0; i_ < (int)K; i_++) { s->rowm[bx_ + i_] = 0; age[blk + i_] = 0; }
+                lm = 0;
+                blk += (int)K; x0 += (int)K * 8; off += (int)K * 16;
+                if (x0 == RNV_W) { x0 = 0; y0 += 8; off += 7 * S; }
+                continue;
+            }
+            tl = s->rowm[bx_]; s->rowm[bx_] = 0; lm = 0;
+        } else if (r3) {
             rnv_u32 v_ = peek32(w0, p0) >> 27;   /* MC 00, MCR 010, ZRES 011, INTRA 100, LAT 101dd, BTC4 110, BTC2 1110, RAW 1111 */
             if (v_ < 8) { mode = MC; p0 += 2; }
             else if (v_ < 12) { mode = MCR; p0 += 3; }

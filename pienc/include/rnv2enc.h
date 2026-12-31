@@ -67,7 +67,7 @@ typedef struct {
     int dither;                /* 1: static 2x2 ordered dither of the source in smooth gradient blocks, for the 6-bit panel.  Prototype: default off */
     int dither_range;          /* gradient test: max-min per channel within a block and its 4 neighbours at most this (default 24) */
     /* superframe budget (0 = off, the old rate control bit for bit).  See README.txt "SUPERFRAME BUDGET". */
-    double rc_tol, btc_lmin; int fill_gap; int prune_nact; double prune_r; int force_mode, smooth, src_mean; double pw_max; int btc_gate; double fill_pen; int r3, src_dead, glass_dead, lat_q4, lat_q2a, lat_q2b, lat_q4c, lat_sharp; double rc_gamma, rc_lmin; /* RNV3 */
+    double rc_tol, btc_lmin; int fill_gap; int prune_nact; double prune_r; int force_mode, smooth, src_mean; double pw_max; int btc_gate; double fill_pen; int r3, r4, src_dead, glass_dead, lat_q4, lat_q2a, lat_q2b, lat_q4c, lat_sharp; double rc_gamma, rc_lmin; /* RNV3/RNV4 */
     int tone_pal; /* --tonepal T: pixels within T codes of a flat pale colour on screen get that colour's mid-level target; 0 = off */
     int nbuf;                  /* frame buffers the decoder rotates (2 or 3; the unit runs 3): a coded block is copied forward on each of the next nbuf - 1 frames it is skipped in, and the cycle model charges each copy */
     double nu_relax, nu_relax_thr; int nu_relax_n; /* cycle price: nu_relax = factor applied inside a frame while cycles are under nu_relax_thr of the cap, at most nu_relax_n times, 0 = off */
@@ -104,6 +104,7 @@ void rnv2enc_set_elapsed(rnv2enc *e, double seconds);
  * only); ndmg < 0 means "no damage information" (everything is checked).  On return *out points to the frame
  * (valid until the next call).  Returns 0 on success. */
 void rnv2enc_force_key(rnv2enc *e);   /* next frame is coded from black */
+void rnv2enc_set_r4(rnv2enc *e, int r4); /* switch between RNV3 (0) and RNV4 (1); call before a key frame */
 int rnv2enc_encode(rnv2enc *e, const uint8_t *pix, int stride, enum rnv2_fmt fmt, const rnv2_rect *dmg, int ndmg,
                    const uint8_t **out, size_t *outlen, rnv2enc_info *info);
 /* reconstruction (= decoder output) and the encoder's YUY2 target, packed YUY2 (Y0 Cb Y1 Cr), 800*480*2 bytes */

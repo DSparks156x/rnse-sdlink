@@ -1,4 +1,4 @@
-/* RNV3 encoder side: lattice build, soft and tone block candidates, their bitstream walkers.  Included by enc.c. */
+/* RNV3/RNV4 encoder side: lattice build, soft and tone block candidates, their bitstream walkers.  Included by enc.c. */
 
 /* ------------------------------------------------------------------ lattice build: a pure function of the target, so a block's reconstruction never depends on its neighbours' decisions */
 #define G8W 101
@@ -156,7 +156,26 @@ static void lat_finish_y(rnv2enc *e) {
     }
 }
 static void job_lat_quant(rnv2enc *e, int idx) {
-    int i, dith = e->p.dither != 0, lo = dith ? LAT_YMIN : 0, hi = dith ? LAT_YMAX : 255; latgrid *L = e->L;
+    int i, j, dith = e->p.dither != 0, lo = dith ? LAT_YMIN : 0, hi = dith ? LAT_YMAX : 255; latgrid *L = e->L;
+    if (e->p.r4) {
+        /* RNV4: no LAT2, no hierarchical quantization. LAT8 & LAT4 share QY8 corners; LAT4 inner/edge points use exact F4. */
+        if (idx == 0) {
+            for (i = 0; i < G8W * G8H; i++) L->QY8[i] = (uint8_t)iclamp(L->F8[i], lo, hi);
+            for (i = 0; i < G4H; i++) {
+                const uint8_t *f4 = L->F4 + i * G4W; uint8_t *q4 = L->QY4 + i * G4W;
+                if (i & 1) {
+                    for (j = 0; j < G4W; j++) q4[j] = (uint8_t)iclamp(f4[j], lo, hi);
+                } else {
+                    const uint8_t *q8 = L->QY8 + (i >> 1) * G8W;
+                    for (j = 0; j < G4W; j += 2) {
+                        q4[j] = q8[j >> 1];
+                        if (j + 1 < G4W) q4[j + 1] = (uint8_t)iclamp(f4[j + 1], lo, hi);
+                    }
+                }
+            }
+        }
+        return;
+    }
     switch (idx) {
     case 0: for (i = 0; i < G8W * G8H; i++) L->QY8[i] = (uint8_t)iclamp(L->F8[i], lo, hi);
             lat_quant3(L->F4, G4W, G4H, 1, e->q4, lo, hi, L->QY4, L->DY4); break;
@@ -294,6 +313,14 @@ static int lat_bits_est(const rnv2enc *e, int b, int d) {
     int noT = by == 0 || e->forced[b - BW] || e->dc[b - BW].valid == 2;
     int noTL = noL && noT && (bx == 0 || by == 0 || e->forced[b - BW - 1] || e->dc[b - BW - 1].valid == 2);
     int noTR = noT && (by == 0 || bx == BW - 1 || e->forced[b - BW + 1] || e->dc[b - BW + 1].valid == 2);
+    if (e->p.r4) {
+        /* RNV4: pre-packed 32-bit words in s3. BR (32b for LAT8, 64b for LAT4) + 32b per corner known to be unshared. */
+        bits = (d == 1 ? 64 : 32);
+        if (noTL) bits += 32;
+        if (noL) bits += 32;
+        if (noTR) bits += 32;
+        return bits;
+    }
 #define SE(v) ue_len(se_map(v))
     if (d == 0) {
         const uint8_t *Q = L->QY8; int s = by * G8W + bx;
@@ -383,6 +410,55 @@ static int btc_emit(const btcinfo *t, emit_t *st, bw_t *w) {
     int k, bits = 0;
     for (k = 0; k < 6; k++) { PUTSE(t->c[k] - st->btc[k]); st->btc[k] = t->c[k]; }
     return bits;
+}
+
+/* RNV4 Stream-3 word helpers */
+static inline void s3_put32(rnv2enc *e, uint32_t v) {
+    if (e->s3n + 4 > e->s3cap) { size_t nc = e->s3cap * 2; uint8_t *nbuf = xmalloc(nc); memcpy(nbuf, e->s3, e->s3n); free(e->s3); e->s3 = nbuf; e->s3cap = nc; }
+    e->s3[e->s3n] = (uint8_t)(v >> 24); e->s3[e->s3n + 1] = (uint8_t)(v >> 16);
+    e->s3[e->s3n + 2] = (uint8_t)(v >> 8); e->s3[e->s3n + 3] = (uint8_t)v;
+    e->s3n += 4;
+}
+static inline uint32_t r4_crn_word(const latgrid *L, int s, int ofs) {
+    return LAT_YW(L->QY8[s] - ofs) | LAT_CW(L->FU8[s], L->FV8[s]);
+}
+static inline int r4_is_lat(const rnv2enc *e, int b) { int m = e->bd[b].mode; return m == M_LAT8 || m == M_LAT4; }
+/* RNV4 LAT8/LAT4 strip bytes in s3 (out == 0: size only, out == 1: append to e->s3). */
+static int r4_lat_strip_emit(rnv2enc *e, int b, int K, int is4, int out) {
+    const latgrid *L = e->L; int bx = b % BW, by = b / BW, ofs = e->p.dither ? LAT_DITH_BASE : 0, k, nw = 0;
+    int kL = bx > 0 && r4_is_lat(e, b - 1);
+    int kT0 = by > 0 && r4_is_lat(e, b - BW);
+    int kTL = kL || kT0 || (bx > 0 && by > 0 && r4_is_lat(e, b - BW - 1));
+    if (!kL) {
+        int s = by * G8W + bx;
+        if (!kTL) { if (out) s3_put32(e, r4_crn_word(L, s, ofs)); nw++; }
+        if (out) s3_put32(e, r4_crn_word(L, s + G8W, ofs)); nw++;
+    }
+    for (k = 0; k < K; k++) {
+        int bx_ = bx + k, s = by * G8W + bx_;
+        int kT = by > 0 && r4_is_lat(e, b + k - BW);
+        int kTR = kT || (by > 0 && bx_ < BW - 1 && r4_is_lat(e, b + k - BW + 1));
+        if (!kTR) { if (out) s3_put32(e, r4_crn_word(L, s + 1, ofs)); nw++; }
+        if (!is4) {
+            if (out) s3_put32(e, r4_crn_word(L, s + G8W + 1, ofs));
+            nw++;
+        } else {
+            if (out) {
+                int t = 2 * by * G4W + 2 * bx_;
+                uint32_t y3 = (uint32_t)(L->QY8[s + G8W + 1] - ofs);
+                uint32_t cb3 = L->FU8[s + G8W + 1], cr3 = L->FV8[s + G8W + 1];
+                uint32_t e1 = (uint32_t)(L->QY4[t + 1] - ofs);
+                uint32_t e2 = (uint32_t)(L->QY4[t + G4W] - ofs);
+                uint32_t e5 = (uint32_t)(L->QY4[t + G4W + 1] - ofs);
+                uint32_t e3 = (uint32_t)(L->QY4[t + G4W + 2] - ofs);
+                uint32_t e4 = (uint32_t)(L->QY4[t + 2 * G4W + 1] - ofs);
+                s3_put32(e, (y3 << 24) | (cb3 << 16) | (e5 << 8) | cr3);
+                s3_put32(e, (e1 << 24) | (e2 << 16) | (e3 << 8) | e4);
+            }
+            nw += 2;
+        }
+    }
+    return nw * 4;
 }
 
 /* ------------------------------------------------------------------ tone blocks */

@@ -17,8 +17,8 @@
 #include <string.h>
 #include "tlink.h"
 
-#define AVL_FMT_MIN     1   /* oldest stream format this chain can send */
-#define AVL_FMT_MAX     1   /* newest */
+#define AVL_FMT_MIN     1   /* oldest stream format this chain can send (RNV2/RNV3) */
+#define AVL_FMT_MAX     2   /* newest (RNV4) */
 #define AVL_FMT_DEFAULT 1   /* assumed when the unit announces nothing: the format of every unit before the handshake */
 
 typedef struct {

@@ -6,11 +6,12 @@
  * RULE: bump SDL_STREAM_FMT whenever the decoder's stream format changes in a way an older encoder/avlink cannot feed, or an
  * older decoder cannot play: the superframe header or TLVs, the audio format, the video container (video_fmt) or the RNV
  * bitstream it decodes. Raise SDL_STREAM_FMT_MIN only when this decoder stops playing an older format. The Pi streams only a
- * format in [SDL_STREAM_FMT_MIN, SDL_STREAM_FMT]. History: 1 = superframe v1, audio_fmt 1, video_fmt 2 (RNV2/RNV3), 2026-11-10. */
+ * format in [SDL_STREAM_FMT_MIN, SDL_STREAM_FMT]. History: 1 = superframe v1, audio_fmt 1, video_fmt 2 (RNV2/RNV3), 2026-11-10;
+ * 2 = adds RNV4 ('R4') video frames (4-byte-aligned Stream-3 strips, shared LAT8/LAT4 corners, fast BTC2/BTC4). */
 #ifndef SDL_VER_H
 #define SDL_VER_H
 
-#define SDL_STREAM_FMT      1    /* the newest stream format this decoder plays */
+#define SDL_STREAM_FMT      2    /* the newest stream format this decoder plays */
 #define SDL_STREAM_FMT_MIN  1    /* the oldest one it still plays */
 
 /* Announcement: 8 single-sector reads, read i at LBA SDL_HS_LBA + (i << 16) + w[i] (w = 16-bit words), i = 0..7, in order.

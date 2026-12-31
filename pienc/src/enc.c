@@ -43,7 +43,8 @@ enum { CY_FRAME = 20000, CY_SKIP = 6, CY_MEM = 306, CY_SKIPCOPY = 100 + 306, CY_
        CY_MC_H = 646, CY_MC_V = 318, CY_MC_HV = 924, CY_HALF_MEM = 38, CY_ZRES = 100 + 306, CY_FILL = 54 + 306,
        CY_RAW = 150 + 306 + 77, CY_COEF = 55, CY_IWHT_FULL = 218, CY_IWHT_BASE = 20, CY_IWHT_PER = 16, CY_DC = 30,
        CY_ADD_Y = 184, CY_ADD_YDC = 152, CY_ADD_C4 = 207, CY_ADD_C4DC = 177,
-       CY_LAT8 = 784, CY_LAT4 = 1016, CY_LAT2 = 2047, CY_BTC4 = 991, CY_BTC2 = 792, CY_DITH = 70 }; /* RNV3: qemu insns + CY_MEM - CY_HDR */
+       CY_LAT8 = 784, CY_LAT4 = 1016, CY_LAT2 = 2047, CY_BTC4 = 991, CY_BTC2 = 792, CY_DITH = 70, /* RNV3: qemu insns + CY_MEM - CY_HDR */
+       CY_R4_RAW = 320, CY_R4_LAT8 = 410, CY_R4_LAT4 = 495, CY_R4_BTC4 = 725, CY_R4_BTC2 = 500, CY_R4_DITH8 = 120, CY_R4_DITH4 = 145 }; /* RNV4: sh-elf-gcc insns + CY_MEM - CY_HDR (+ conservative strip margin) */
 static const int WSB[8] = {20, 20, 20, 20, 44, 44, 33, 33}; /* 1, 2.2, 1.65 (rnv2.WCB/WCR) x20 */
 #define DSCALE 320.0                                         /* pd8 is x16, weights x20 */
 #define MAXG 8
@@ -992,9 +993,10 @@ static void job_analyse(rnv2enc *e, int row) { int b, nc = 0; for (b = row * BW;
 /* the block's best J without soft and tone candidates */
 static inline float jb_cheap(const rnv2enc *e, const blkdc *h, float lg, float ng) {
     float j = h->Jdm + lg * (3 + h->mvbits) + ng * (CY_HDR + h->mcc), t; int c;
+    int cy_raw = e->p.r4 ? CY_R4_RAW : CY_RAW, raw_b = e->p.r4 ? (2 + 1024) : (3 + 1024);
     if (!e->key) { t = h->Jds + lg + ng * h->cskip; if (t < j) j = t; }
     t = h->Jdi * (float)e->p.fill_pen + lg * (3 + 15 + CBPB(0)) + ng * (CY_HDR + CY_FILL); if (t < j) j = t;
-    if (e->p.use_raw) { t = lg * (3 + 1024) + ng * (CY_HDR + CY_RAW); if (t < j) j = t; }
+    if (e->p.use_raw) { t = lg * raw_b + ng * (CY_HDR + cy_raw); if (t < j) j = t; }
     for (c = 0; c < 3; c++) if (h->cand[c] != DCNONE) {
         int B, cy; float g; unsigned cbp = dcand_eval(&e->dcp[h->cand[c]], lg, ng, &B, &cy, &g);
         if (cbp) { t = (c == 0 ? h->Jdm : c == 1 ? h->Jds : h->Jdi) - g + lg * (3 + (c == 0 ? h->mvbits : c == 2 ? 15 : 0) + B + CBPB(cbp)) + ng * (CY_HDR + (c == 0 ? h->mcc : c == 1 ? CY_ZRES : CY_FILL) + cy); if (t < j) j = t; }
@@ -1059,20 +1061,24 @@ static inline int ssd16(const uint8_t *a, const uint8_t *b, int n) {
 #define GATE_B4 0.15f   /* BTC4 the same */
 #define LAT2_MINBITS 25
 static void analyse_soft(rnv2enc *e, int b, int gated) {
-    const int dith = e->p.dither != 0;
-    const int CL_[3] = {CY_LAT8 + (dith ? CY_DITH : 0), CY_LAT4 + (dith ? CY_DITH : 0), CY_LAT2};
+    const int r4 = e->p.r4, dith = e->p.dither != 0;
+    const int CL_[3] = {r4 ? CY_R4_LAT8 + (dith ? CY_R4_DITH8 : 0) : CY_LAT8 + (dith ? CY_DITH : 0),
+                        r4 ? CY_R4_LAT4 + (dith ? CY_R4_DITH4 : 0) : CY_LAT4 + (dith ? CY_DITH : 0), CY_LAT2};
+    const int cb2 = r4 ? CY_R4_BTC2 : CY_BTC2, cb4 = r4 ? CY_R4_BTC4 : CY_BTC4;
+    const int bb2 = r4 ? (4 + 128) : (4 + 64 + 16), bb4 = r4 ? (3 + 192) : (3 + 128 + 16);
+    const int lat_hdr = r4 ? 2 : 5, lat_minb = r4 ? 34 : 8;
     blkstat *s = &e->bs[b]; blkdc *h = &e->dc[b]; uint8_t S[128], rec[128]; uint32_t dd[8]; int d, k, ry = h->ry, rc = h->rc, skip84 = 0;
     double Dl[3] = {-1, -1, -1}; float ip = h->ipw, lg = (float)e->lam_gate * ip, ng = (float)e->nu_gate * ip, jb = 0, E22 = 0;
-    if (!e->p.r3) return;
+    if (!e->p.r3 && !r4) return;
     if (e->p.force_mode > 0 || e->p.stale_w > 0) gated = 0;
     h->Dlat[0] = h->Dlat[1] = h->Dlat[2] = h->Dbtc[0] = h->Dbtc[1] = INFINITY;
     if (gated) {
         jb = jb_cheap(e, h, lg, ng);
-        if (jb < lg * 8 + ng * (CY_HDR + CL_[0])) return; /* within what the cheapest soft block costs in bits and cycles alone */
+        if (jb < lg * lat_minb + ng * (CY_HDR + CL_[0])) return; /* within what the cheapest soft block costs in bits and cycles alone */
     }
     gather_blk(e->tY, e->tU, e->tV, b, S);
-    if (gated) { E22 = cell_energy(e, S); skip84 = jb < GATE_L84 * E22 + lg * 8 + ng * (CY_HDR + CL_[0]); }
-    if (e->lat_ok) for (d = 0; d < 3; d++) {
+    if (gated) { E22 = cell_energy(e, S); skip84 = jb < GATE_L84 * E22 + lg * lat_minb + ng * (CY_HDR + CL_[0]); }
+    if (e->lat_ok) for (d = 0; d < (r4 ? 2 : 3); d++) {
         if (d < 2 && skip84) continue;
         if (d > 0 && Dl[d - 1] >= 0 && Dl[d - 1] < 16) break; /* a coarser lattice is already nearly exact */
         if (d == 2 && gated && jb < GATE_L2 * E22 + lg * LAT2_MINBITS + ng * (CY_HDR + CL_[2])) break;
@@ -1080,11 +1086,11 @@ static void analyse_soft(rnv2enc *e, int b, int gated) {
         if (gated && d > 0 && Dl[d - 1] >= 0 && (lg * (h->blat[d] - h->blat[d - 1]) + ng * (CL_[d] - CL_[d - 1])) > 1.5 * Dl[d - 1]) break; /* even an exact block would not pay for the extra bits and cycles */
         lat_recon(e, b, d, rec); e->k->pd8(S, rec, e->kappa16, e->thr, dd);
         Dl[d] = wsum(dd) / DSCALE; h->Dlat[d] = (float)Dl[d];
-        if (gated) { float t = (float)Dl[d] + lg * (5 + h->blat[d]) + ng * (CY_HDR + CL_[d]); if (t < jb) jb = t; }
+        if (gated) { float t = (float)Dl[d] + lg * (lat_hdr + h->blat[d]) + ng * (CY_HDR + CL_[d]); if (t < jb) jb = t; }
     }
     { int tone = ry >= 10 || rc >= 10;
       if (gated) { /* a block already within what the tone bits would cost cannot gain; at a very low lambda RAW beats it anyway */
-          if (jb < lg * 84 + ng * (CY_HDR + CY_BTC2) || e->lam_est * ip < e->p.btc_lmin) tone = 0;
+          if (jb < lg * bb2 + ng * (CY_HDR + cb2) || e->lam_est * ip < e->p.btc_lmin) tone = 0;
       }
       if (tone && ry >= rc) { /* most pixels in the middle of the range: texture or a gradient, not two tones */
           int n_mid = 0, ymn = 255; for (k = 0; k < 64; k++) if (S[k] < ymn) ymn = S[k]; { int q_ = ry / 4, m0 = ymn + q_, m1 = ymn + ry - q_; for (k = 0; k < 64; k++) n_mid += S[k] > m0 && S[k] < m1; if (n_mid > 26) tone = 0; } }
@@ -1096,8 +1102,8 @@ static void analyse_soft(rnv2enc *e, int b, int gated) {
         btc2_rec(&s->btc[1], s->m2, rec);
         E2 = ssd16(S, rec, 4) + 2 * ssd16(S + 64, rec + 64, 4);
         if (E2 * e->p.btc_gate <= E) {
-            if (!gated || jb >= GATE_B2 * (float)E2 + lg * (4 + 64 + 16) + ng * (CY_HDR + CY_BTC2)) { e->k->pd8(S, rec, e->kappa16, e->thr, dd); h->Dbtc[1] = (float)(wsum(dd) / DSCALE); }
-            if (!gated || jb >= GATE_B4 * (float)E2 + lg * (3 + 128 + 16) + ng * (CY_HDR + CY_BTC4)) { btc_full(&bc, &s->btc[0], s->m4); btc4_rec(&s->btc[0], s->m4, rec); e->k->pd8(S, rec, e->kappa16, e->thr, dd); h->Dbtc[0] = (float)(wsum(dd) / DSCALE); }
+            if (!gated || jb >= GATE_B2 * (float)E2 + lg * bb2 + ng * (CY_HDR + cb2)) { e->k->pd8(S, rec, e->kappa16, e->thr, dd); h->Dbtc[1] = (float)(wsum(dd) / DSCALE); }
+            if (!gated || jb >= GATE_B4 * (float)E2 + lg * bb4 + ng * (CY_HDR + cb4)) { btc_full(&bc, &s->btc[0], s->m4); btc4_rec(&s->btc[0], s->m4, rec); e->k->pd8(S, rec, e->kappa16, e->thr, dd); h->Dbtc[0] = (float)(wsum(dd) / DSCALE); }
         }
       } }
 }
@@ -1143,26 +1149,30 @@ static inline void decide_block(const rnv2enc *e, int b, const decpar *q) {
     case MCR: d->cand = 0; d->cbp = (uint8_t)cbp[0]; d->cbits = B[0]; d->cyc = CY_HDR + h->mcc + cy[0]; d->dist = Dc[0]; d->ebits = 6 + h->mvbits + B[0] + CBPB(cbp[0]); break;
     case ZRES: d->cand = 1; d->cbp = (uint8_t)cbp[1]; d->cbits = B[1]; d->cyc = CY_HDR + CY_ZRES + cy[1]; d->dist = Dc[1]; d->ebits = 6 + B[1] + CBPB(cbp[1]); break;
     case INTRA: d->cand = 2; d->cbp = (uint8_t)cbp[2]; d->cbits = B[2]; d->cyc = CY_HDR + CY_FILL + cy[2]; d->dist = Dc[2]; d->ebits = 6 + 15 + B[2] + CBPB(cbp[2]); break;
-    case M_LAT8: d->cyc = CY_HDR + CY_LAT8 + (e->p.dither ? CY_DITH : 0); d->dist = h->Dlat[0]; d->ebits = 8 + h->blat[0]; break;
-    case M_LAT4: d->cyc = CY_HDR + CY_LAT4 + (e->p.dither ? CY_DITH : 0); d->dist = h->Dlat[1]; d->ebits = 8 + h->blat[1]; break;
+    case M_LAT8: d->cyc = CY_HDR + (e->p.r4 ? CY_R4_LAT8 + (e->p.dither ? CY_R4_DITH8 : 0) : CY_LAT8 + (e->p.dither ? CY_DITH : 0)); d->dist = h->Dlat[0]; d->ebits = (e->p.r4 ? 2 : 8) + h->blat[0]; break;
+    case M_LAT4: d->cyc = CY_HDR + (e->p.r4 ? CY_R4_LAT4 + (e->p.dither ? CY_R4_DITH4 : 0) : CY_LAT4 + (e->p.dither ? CY_DITH : 0)); d->dist = h->Dlat[1]; d->ebits = (e->p.r4 ? 2 : 8) + h->blat[1]; break;
     case M_LAT2: d->cyc = CY_HDR + CY_LAT2; d->dist = h->Dlat[2]; d->ebits = 8 + h->blat[2]; break;
-    case M_BTC4: d->cyc = CY_HDR + CY_BTC4; d->dist = h->Dbtc[0]; d->ebits = 6 + 128 + 16; break;
-    case M_BTC2: d->cyc = CY_HDR + CY_BTC2; d->dist = h->Dbtc[1]; d->ebits = 7 + 64 + 16; break;
-    default: d->cyc = CY_HDR + CY_RAW; d->dist = 0; d->ebits = 7 + 1024; break;
+    case M_BTC4: d->cyc = CY_HDR + (e->p.r4 ? CY_R4_BTC4 : CY_BTC4); d->dist = h->Dbtc[0]; d->ebits = e->p.r4 ? (6 + 192) : (6 + 128 + 16); break;
+    case M_BTC2: d->cyc = CY_HDR + (e->p.r4 ? CY_R4_BTC2 : CY_BTC2); d->dist = h->Dbtc[1]; d->ebits = e->p.r4 ? (7 + 128) : (7 + 64 + 16); break;
+    default: d->cyc = CY_HDR + (e->p.r4 ? CY_R4_RAW : CY_RAW); d->dist = 0; d->ebits = (e->p.r4 ? 2 : 7) + 1024; break;
     }
 }
 /* only the active blocks: the decision of a forced block is fixed for the whole frame */
 #define DSLICE 128
 #define DECIDE() run_w(e, job_decide, (e->nact + DSLICE - 1) / DSLICE, e->nact, 512)
 static inline void decide_list(rnv2enc *e, const uint16_t *list, int cnt, int j) {
-    int i, n = (j + 1) * DSLICE, dc_ = e->p.dither ? CY_DITH : 0; double l = e->lam, nu = e->lam * e->cmu; decpar q;
+    int i, n = (j + 1) * DSLICE, r4 = e->p.r4, dith = e->p.dither != 0; double l = e->lam, nu = e->lam * e->cmu; decpar q;
+    int cy_raw = r4 ? CY_R4_RAW : CY_RAW;
+    int cy_l8 = r4 ? CY_R4_LAT8 + (dith ? CY_R4_DITH8 : 0) : CY_LAT8 + (dith ? CY_DITH : 0);
+    int cy_l4 = r4 ? CY_R4_LAT4 + (dith ? CY_R4_DITH4 : 0) : CY_LAT4 + (dith ? CY_DITH : 0);
+    int cy_b4 = r4 ? CY_R4_BTC4 : CY_BTC4, cy_b2 = r4 ? CY_R4_BTC2 : CY_BTC2;
     q.lam = (float)l; q.nu = (float)nu;
-    q.K[RAW] = e->p.use_raw ? (float)(l * (3 + 1024) + nu * (CY_HDR + CY_RAW)) : INFINITY;
-    q.K[M_LAT8] = (float)(l * 5 + nu * (CY_HDR + CY_LAT8 + dc_));
-    q.K[M_LAT4] = (float)(l * 5 + nu * (CY_HDR + CY_LAT4 + dc_));
-    q.K[M_LAT2] = (float)(l * 5 + nu * (CY_HDR + CY_LAT2));
-    q.K[M_BTC4] = (float)(l * (3 + 128 + 16) + nu * (CY_HDR + CY_BTC4));
-    q.K[M_BTC2] = (float)(l * (4 + 64 + 16) + nu * (CY_HDR + CY_BTC2));
+    q.K[RAW] = e->p.use_raw ? (float)(l * ((r4 ? 2 : 3) + 1024) + nu * (CY_HDR + cy_raw)) : INFINITY;
+    q.K[M_LAT8] = (float)(l * (r4 ? 2 : 5) + nu * (CY_HDR + cy_l8));
+    q.K[M_LAT4] = (float)(l * (r4 ? 2 : 5) + nu * (CY_HDR + cy_l4));
+    q.K[M_LAT2] = r4 ? INFINITY : (float)(l * 5 + nu * (CY_HDR + CY_LAT2));
+    q.K[M_BTC4] = (float)(l * (r4 ? (3 + 192) : (3 + 128 + 16)) + nu * (CY_HDR + cy_b4));
+    q.K[M_BTC2] = (float)(l * (r4 ? (4 + 128) : (4 + 64 + 16)) + nu * (CY_HDR + cy_b2));
     if (n > cnt) n = cnt;
     for (i = j * DSLICE; i < n; i++) decide_block(e, list[i], &q);
 }
@@ -1212,16 +1222,28 @@ static void fast_size(const rnv2enc *e, double *bits, double *cyc) {
 /* exact frame size (bytes incl. 24-byte header) and modelled decode cycles of the current decisions */
 static void frame_size(rnv2enc *e, size_t *bytes, double *cyc) {
     int64_t b0 = 0, b1 = 0, b2 = 0, nraw = 0, ns3 = 0; int run = 0, pmx = 0, pmy = 0, pf[3] = {128, 128, 128}, b, nc = 0; double cy = CY_FRAME; emit_t st;
-    static const uint8_t ML[M_COUNT] = {0, 2, 3, 3, 3, 4, 5, 5, 5, 3, 4}; int r3 = e->p.r3;
+    static const uint8_t ML[M_COUNT]  = {0, 2, 3, 3, 3, 4, 5, 5, 5, 3, 4};
+    static const uint8_t ML4[M_COUNT] = {0, 2, 3, 3, 3, 4, 4, 4, 0, 3, 4};
+    int r3 = e->p.r3, r4 = e->p.r4;
     memset(&st, 0, sizeof st); { int i_, j_; for (i_ = 0; i_ < 3; i_++) for (j_ = 0; j_ < 3; j_++) st.last[i_][j_] = 128; for (i_ = 0; i_ < 6; i_++) st.btc[i_] = 128; }
     for (b = 0; b < NB; b++) {
         const blkdec *d = &e->bd[b]; int m = d->mode;
+        if (m == SKIP) { cy += d->cyc; run++; continue; }
+        if (r4 && (m == M_LAT8 || m == M_LAT4 || m == RAW)) {
+            int row_end = ((b / BW) + 1) * BW, K = 1, k;
+            while (b + K < row_end && e->bd[b + K].mode == m) K++;
+            for (k = 0; k < K; k++) cy += e->bd[b + k].cyc;
+            b0 += ue_len((uint32_t)run) + ML4[m] + ue_len((uint32_t)(K - 1)); run = 0; nc += K;
+            if (m == RAW) nraw += K;
+            else ns3 += r4_lat_strip_emit(e, b, K, m == M_LAT4, 0);
+            b += K - 1;
+            continue;
+        }
         cy += d->cyc;
-        if (m == SKIP) { run++; continue; }
-        b0 += ue_len((uint32_t)run) + (r3 ? ML[m] : (m >= INTRA ? 3 : 2)); run = 0; nc++;
+        b0 += ue_len((uint32_t)run) + (r4 ? ML4[m] : r3 ? ML[m] : (m >= INTRA ? 3 : 2)); run = 0; nc++;
         if (m >= M_LAT8 && m <= M_LAT2) { b1 += lat_emit(e, b, m - M_LAT8, &st, NULL); continue; }
-        if (m == M_BTC4) { b1 += btc_emit(&e->bs[b].btc[0], &st, NULL); ns3 += 16; continue; }
-        if (m == M_BTC2) { b1 += btc_emit(&e->bs[b].btc[1], &st, NULL); ns3 += 8; continue; }
+        if (m == M_BTC4) { if (r4) ns3 += 24; else { b1 += btc_emit(&e->bs[b].btc[0], &st, NULL); ns3 += 16; } continue; }
+        if (m == M_BTC2) { if (r4) ns3 += 16; else { b1 += btc_emit(&e->bs[b].btc[1], &st, NULL); ns3 += 8; } continue; }
         if (m == MCR || m == ZRES || m == INTRA) b0 += CBPB(d->cbp);
         if (m == MC || m == MCR) { int mx = e->mv0[b][0], my = e->mv0[b][1]; b1 += ue_len(se_map(mx - pmx)) + ue_len(se_map(my - pmy)); pmx = mx; pmy = my; }
         if (m == INTRA) { int k; for (k = 0; k < 3; k++) { b1 += ue_len(se_map(e->bs[b].fill[k] - pf[k])); pf[k] = e->bs[b].fill[k]; } }
@@ -1229,7 +1251,7 @@ static void frame_size(rnv2enc *e, size_t *bytes, double *cyc) {
         b2 += d->cbits;
     }
     if (run) b0 += ue_len((uint32_t)run);
-    { size_t h = (size_t)(24 + (b0 + 7) / 8 + (b1 + 7) / 8 + (b2 + 7) / 8); if (r3) h = (h + 3) & ~(size_t)3; *bytes = h + (size_t)(128 * nraw + ns3); }
+    { size_t h = (size_t)(24 + (b0 + 7) / 8 + (b1 + 7) / 8 + (b2 + 7) / 8); if (r3 || r4) h = (h + 3) & ~(size_t)3; *bytes = h + (size_t)(128 * nraw + ns3); }
     *cyc = cy; e->ncoded = nc;
 }
 
@@ -1305,21 +1327,39 @@ static inline void s3_put_raw(rnv2enc *e, int b) {
 
 /* serial bitstream writer */
 static void write_stream(rnv2enc *e, int qp) {
-    int b, run = 0, pmx = 0, pmy = 0, pf[3] = {128, 128, 128}, r3 = e->p.r3; emit_t st;
+    int b, run = 0, pmx = 0, pmy = 0, pf[3] = {128, 128, 128}, r3 = e->p.r3, r4 = e->p.r4; emit_t st;
     static const uint8_t MCODE2[6][2] = {{0, 0}, {0, 2}, {1, 2}, {2, 2}, {6, 3}, {7, 3}};
     static const uint8_t MCODE3[M_COUNT][2] = {{0, 0}, {0, 2}, {2, 3}, {3, 3}, {4, 3}, {15, 4}, {20, 5}, {21, 5}, {22, 5}, {6, 3}, {14, 4}}; /* MC 00, MCR 010, ZRES 011, INTRA 100, LAT 101dd, BTC4 110, BTC2 1110, RAW 1111 */
+    static const uint8_t MCODE4[M_COUNT][2] = {{0, 0}, {0, 2}, {2, 3}, {3, 3}, {4, 3}, {15, 4}, {10, 4}, {11, 4}, {0, 0}, {6, 3}, {14, 4}};  /* MC 00, MCR 010, ZRES 011, INTRA 100, LAT8 1010, LAT4 1011, BTC4 110, BTC2 1110, RAW 1111 */
     memset(&st, 0, sizeof st); { int i_, j_; for (i_ = 0; i_ < 3; i_++) for (j_ = 0; j_ < 3; j_++) st.last[i_][j_] = 128; for (i_ = 0; i_ < 6; i_++) st.btc[i_] = 128; }
     bw_reset(&e->w0); bw_reset(&e->w1); bw_reset(&e->w2); e->s3n = 0;
     for (b = 0; b < NB; b++) {
         const blkdec *d = &e->bd[b]; int m = d->mode;
         if (m == SKIP) { run++; continue; }
+        if (r4 && (m == M_LAT8 || m == M_LAT4 || m == RAW)) {
+            int row_end = ((b / BW) + 1) * BW, K = 1, k;
+            while (b + K < row_end && e->bd[b + K].mode == m) K++;
+            bw_ue(&e->w0, (uint32_t)run); run = 0;
+            bw_put(&e->w0, MCODE4[m][0], MCODE4[m][1]);
+            bw_ue(&e->w0, (uint32_t)(K - 1));
+            if (m == RAW) { for (k = 0; k < K; k++) s3_put_raw(e, b + k); }
+            else r4_lat_strip_emit(e, b, K, m == M_LAT4, 1);
+            b += K - 1;
+            continue;
+        }
         bw_ue(&e->w0, (uint32_t)run); run = 0;
-        if (r3) bw_put(&e->w0, MCODE3[m][0], MCODE3[m][1]);
+        if (r4) bw_put(&e->w0, MCODE4[m][0], MCODE4[m][1]);
+        else if (r3) bw_put(&e->w0, MCODE3[m][0], MCODE3[m][1]);
         else bw_put(&e->w0, MCODE2[m][0], MCODE2[m][1]);
         if (m >= M_LAT8 && m <= M_LAT2) { lat_emit(e, b, m - M_LAT8, &st, &e->w1); continue; }
         if (m == M_BTC4 || m == M_BTC2) {
-            int nb = m == M_BTC4 ? 16 : 8;
-            btc_emit(&e->bs[b].btc[m == M_BTC4 ? 0 : 1], &st, &e->w1);
+            int nb = m == M_BTC4 ? 16 : 8; const btcinfo *bi = &e->bs[b].btc[m == M_BTC4 ? 0 : 1];
+            if (r4) {
+                s3_put32(e, LAT_YW(bi->c[0]) | LAT_CW(bi->c[2], bi->c[4]));
+                s3_put32(e, LAT_YW(bi->c[1]) | LAT_CW(bi->c[3], bi->c[5]));
+            } else {
+                btc_emit(bi, &st, &e->w1);
+            }
             if (e->s3n + nb > e->s3cap) { size_t nc = e->s3cap * 2; uint8_t *nbuf = xmalloc(nc); memcpy(nbuf, e->s3, e->s3n); free(e->s3); e->s3 = nbuf; e->s3cap = nc; }
             memcpy(e->s3 + e->s3n, m == M_BTC4 ? e->bs[b].m4 : e->bs[b].m2, (size_t)nb); e->s3n += nb;
             continue;
@@ -1353,12 +1393,12 @@ static void write_stream(rnv2enc *e, int qp) {
     }
     if (run) bw_ue(&e->w0, (uint32_t)run);
     bw_flush(&e->w0); bw_flush(&e->w1); bw_flush(&e->w2);
-    if (r3) while ((24 + e->w0.n + e->w1.n + e->w2.n) & 3) { if (e->w2.n + 1 > e->w2.cap) bw_grow(&e->w2); e->w2.buf[e->w2.n++] = 0; } /* stream 3 starts word aligned */
+    if (r3 || r4) while ((24 + e->w0.n + e->w1.n + e->w2.n) & 3) { if (e->w2.n + 1 > e->w2.cap) bw_grow(&e->w2); e->w2.buf[e->w2.n++] = 0; } /* stream 3 starts word aligned */
     {
         size_t n = 24 + e->w0.n + e->w1.n + e->w2.n + e->s3n; uint8_t *o; size_t l[4]; int i;
         if (n > e->ocap) { free(e->obuf); e->ocap = n * 2; e->obuf = xmalloc(e->ocap); }
         o = e->obuf; l[0] = e->w0.n; l[1] = e->w1.n; l[2] = e->w2.n; l[3] = e->s3n;
-        o[0] = 'R'; o[1] = r3 ? '3' : '2'; o[2] = (uint8_t)((e->fn >> 8) & 0xFF); o[3] = (uint8_t)(e->fn & 0xFF); o[4] = (uint8_t)qp; o[5] = r3 ? (uint8_t)(e->p.dither ? 1 : 0) : 1; o[6] = r3 ? (uint8_t)(e->q4 | e->q2a << 4) : 0; o[7] = r3 ? (uint8_t)(e->q2b | e->q4c << 4) : 0;
+        o[0] = 'R'; o[1] = r4 ? '4' : r3 ? '3' : '2'; o[2] = (uint8_t)((e->fn >> 8) & 0xFF); o[3] = (uint8_t)(e->fn & 0xFF); o[4] = (uint8_t)qp; o[5] = (r3 || r4) ? (uint8_t)(e->p.dither ? 1 : 0) : 1; o[6] = (r3 && !r4) ? (uint8_t)(e->q4 | e->q2a << 4) : 0; o[7] = (r3 && !r4) ? (uint8_t)(e->q2b | e->q4c << 4) : 0;
         for (i = 0; i < 4; i++) { o[8 + 4 * i] = (uint8_t)(l[i] >> 24); o[9 + 4 * i] = (uint8_t)(l[i] >> 16); o[10 + 4 * i] = (uint8_t)(l[i] >> 8); o[11 + 4 * i] = (uint8_t)l[i]; }
         o += 24;
         memcpy(o, e->w0.buf, l[0]); o += l[0]; memcpy(o, e->w1.buf, l[1]); o += l[1]; memcpy(o, e->w2.buf, l[2]); o += l[2]; memcpy(o, e->s3, l[3]);
@@ -1383,7 +1423,7 @@ void rnv2enc_default_params(rnv2enc_params *p) {
     p->link_cap = 0; p->adapt = 1; p->nlevels = 12; p->lam_lo = 0.0025; p->lam_x = 0.01; p->kappa_lo = 16; p->thr_lo = 0; p->fill_target = 0.25; p->hyst = 0.85; p->dwell = 4; p->pin_level = -1;
     p->max_tries = 12; p->threads = 1; p->static_skip = 1; p->simd = 1; p->me_level = 2; p->me_win_thr = 0; p->me_win_max = 1024; p->rt_rc = 1; p->prune = 3; p->qp_pred = 1;
     p->lag_target = 0.5; p->refine_static = 1; p->max_frame = 1.5; p->stale_d = 6000; p->stale_w = 0; p->burst_probe = 1; p->mu_relax = 1; p->qp_drop = 4; p->fast_refine = 1; p->dither = 0; p->dither_range = 24;
-    p->rc_tol = 0.88; p->btc_lmin = 0.02; p->fill_gap = 1; p->prune_nact = 1200; p->prune_r = 1.5; p->smooth = 0; p->src_mean = 48; p->pw_max = 3; p->btc_gate = 5; p->fill_pen = 2.0; p->r3 = 1; p->src_dead = 3; p->glass_dead = 1; p->lat_q4 = 2; p->lat_q2a = 2; p->lat_q2b = 3; p->lat_q4c = 3; p->lat_sharp = 0; p->rc_gamma = 1.0; p->sf_budget = 0; p->trim_ratio = 1.35; p->spill_qp = 18; p->spill_sf = 2; p->spill_gap = 30; p->spill_carry = 1; p->trim_max = 3; p->spill_cyc = 1; p->nu_relax = 0.5; p->nu_relax_thr = 0.90; p->nu_relax_n = 3; p->nbuf = 3;
+    p->rc_tol = 0.88; p->btc_lmin = 0.02; p->fill_gap = 1; p->prune_nact = 1200; p->prune_r = 1.5; p->smooth = 0; p->src_mean = 48; p->pw_max = 3; p->btc_gate = 5; p->fill_pen = 2.0; p->r3 = 1; p->r4 = 0; p->src_dead = 3; p->glass_dead = 1; p->lat_q4 = 2; p->lat_q2a = 2; p->lat_q2b = 3; p->lat_q4c = 3; p->lat_sharp = 0; p->rc_gamma = 1.0; p->sf_budget = 0; p->trim_ratio = 1.35; p->spill_qp = 18; p->spill_sf = 2; p->spill_gap = 30; p->spill_carry = 1; p->trim_max = 3; p->spill_cyc = 1; p->nu_relax = 0.5; p->nu_relax_thr = 0.90; p->nu_relax_n = 3; p->nbuf = 3;
 }
 
 static void set_level(rnv2enc *e, int L);
@@ -1393,6 +1433,10 @@ void rnv2enc_force_key(rnv2enc *e) {
     memset(e->R[0][0], 0, W * H); memset(e->R[0][1], 128, CW * H); memset(e->R[0][2], 128, CW * H);
     if (e->HP[0][0]) for (i = 0; i < 3; i++) { memset(e->HP[0][i], 0, W * H); memset(e->HP[1][i], 128, CW * H); memset(e->HP[2][i], 128, CW * H); } /* half-pel planes of black */
     e->rb = 0; e->first = 1; memset(e->prevmode, INTRA, NB); memset(e->cpage, 0, NB); memset(e->prev_mv, 0, sizeof e->prev_mv); memset(e->clean, 0, NB);
+}
+void rnv2enc_set_r4(rnv2enc *e, int r4) {
+    int v = r4 != 0;
+    if (e->p.r4 != v) { e->p.r4 = v; e->lat_valid = 0; e->szrat = 0; }
 }
 
 rnv2enc *rnv2enc_create(const rnv2enc_params *p) {
@@ -1564,12 +1608,13 @@ int rnv2enc_encode(rnv2enc *e, const uint8_t *pix, int stride, enum rnv2_fmt fmt
           qp = 0; while (qp < e->p.qp_max && QSTEP2[qp] < st_) qp++; if (qp < e->qp - qdrop) qp = e->qp - qdrop; if (qp < e->p.qp_min) qp = e->p.qp_min; }
         e->lvl = e->nlev - 1; set_level(e, e->lvl); set_qp(e, qp);
         e->lat_ok = 0;
-        if (e->p.r3) {
+        if (e->p.r3 || e->p.r4) {
             int any = e->key; for (b = 0; b < NB && !any; b++) any = e->changed[b];
             if (any || !e->lat_valid) {
                 run_w(e, job_lat_f2, 6, e->nact, 256);
                 lat_finish_y(e);
-                run_w(e, job_lat_quant, 4, e->nact, 256);
+                if (e->p.r4) job_lat_quant(e, 0);
+                else run_w(e, job_lat_quant, 4, e->nact, 256);
                 e->lat_valid = 1;
             }
             e->lat_ok = 1;

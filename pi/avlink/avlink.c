@@ -595,6 +595,15 @@ static rnse_ver_t g_ver;
 static uint64_t g_rnse_seen;
 static int g_ver_none_logged, g_hs_reject;
 static uint32_t g_hs_blocked;
+static int g_sent_fmt = AVL_FMT_DEFAULT;
+static void send_fmt(int fmt)
+{
+    char b[32];
+    int n;
+    if (g_keyfd < 0 || !fmt || fmt == g_sent_fmt) return;
+    n = snprintf(b, sizeof b, "fmt %d\nkey\n", fmt);
+    if (write(g_keyfd, b, (size_t)n) == n) g_sent_fmt = fmt;
+}
 static void rnse_report(void)
 {
     char line[256];
@@ -635,6 +644,7 @@ static void rnse_update(void)
     rnse_ver_verdict(&g_ver, &vd);
     memcpy(link_msg(&g_link, TL_HS_VERDICT, sizeof vd), &vd, sizeof vd);   /* every time: the Teensy may have lost it (new sender) */
     if (changed) rnse_report();
+    if (g_ver.fmt) send_fmt(g_ver.fmt);
     if (!g_ver.fmt && !g_hs_reject) { g_hs_reject = 1; if (g_can_discard) video_discard(); }
     else if (g_ver.fmt) g_hs_reject = 0;
 }
