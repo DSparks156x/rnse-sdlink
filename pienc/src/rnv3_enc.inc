@@ -1,4 +1,4 @@
-/* RNV3 encoder side: lattice build, soft and tone block candidates, their bitstream walker.  Included by enc.c. */
+/* RNV3 encoder side: lattice build, soft and tone block candidates, their bitstream walkers.  Included by enc.c. */
 
 /* ------------------------------------------------------------------ lattice build: a pure function of the target, so a block's reconstruction never depends on its neighbours' decisions */
 #define G8W 101
@@ -9,20 +9,30 @@
 #define G2H 241
 static inline int iclamp(int v, int a, int b) { return v < a ? a : v > b ? b : v; }
 
-/* one output row of the tent: 3 source rows, every 2nd column.  Same result as the scalar loop */
+/* one output row of the tent: 3 source rows, every 2nd column.  Same result as the scalar loop.
+ * NEON: 3 vld2q_u8 per 16 output pixels (6x fewer loads than 9 loads per 8 pixels). */
 static inline void tent_row(const uint8_t *r0, const uint8_t *r1, const uint8_t *r2, int sw, uint8_t *d, int dw) {
     int j = 0;
     { int x = 0, xb = sw > 1 ? 1 : 0; d[0] = (uint8_t)((r0[0] + 2 * r0[x] + r0[xb] + 2 * (r1[0] + 2 * r1[x] + r1[xb]) + r2[0] + 2 * r2[x] + r2[xb] + 8) >> 4); }
     j = 1;
 #ifdef __ARM_NEON
-    for (; j + 8 <= dw && 2 * (j + 7) + 1 <= sw - 1; j += 8) {
+    for (; j + 16 <= dw && 2 * (j + 15) + 1 <= sw - 1; j += 16) {
         int x = 2 * j;
-        uint16x8_t m0 = vmovl_u8(vget_low_u8(vld2q_u8(r0 + x).val[0])), m1 = vmovl_u8(vget_low_u8(vld2q_u8(r1 + x).val[0])), m2 = vmovl_u8(vget_low_u8(vld2q_u8(r2 + x).val[0]));
-        uint16x8_t a0 = vmovl_u8(vget_low_u8(vld2q_u8(r0 + x - 1).val[0])), a1 = vmovl_u8(vget_low_u8(vld2q_u8(r1 + x - 1).val[0])), a2 = vmovl_u8(vget_low_u8(vld2q_u8(r2 + x - 1).val[0]));
-        uint16x8_t b0 = vmovl_u8(vget_low_u8(vld2q_u8(r0 + x + 1).val[0])), b1 = vmovl_u8(vget_low_u8(vld2q_u8(r1 + x + 1).val[0])), b2 = vmovl_u8(vget_low_u8(vld2q_u8(r2 + x + 1).val[0]));
-        uint16x8_t ca = vaddq_u16(vaddq_u16(a0, a2), vshlq_n_u16(a1, 1)), cm = vaddq_u16(vaddq_u16(m0, m2), vshlq_n_u16(m1, 1)), cb_ = vaddq_u16(vaddq_u16(b0, b2), vshlq_n_u16(b1, 1));
-        uint16x8_t v = vaddq_u16(vaddq_u16(ca, cb_), vshlq_n_u16(cm, 1));
-        vst1_u8(d + j, vmovn_u16(vshrq_n_u16(vaddq_u16(v, vdupq_n_u16(8)), 4)));
+        uint8x16x2_t p0 = vld2q_u8(r0 + x - 1), p1 = vld2q_u8(r1 + x - 1), p2 = vld2q_u8(r2 + x - 1);
+        /* p.val[0] = r[x-1, x+1, ..., x+29] (left); p.val[1] = r[x, x+2, ..., x+30] (center).
+         * right = [p.val[0][1..15], r[x+31]] */
+        uint8x16_t b0 = vextq_u8(p0.val[0], vdupq_n_u8(r0[x + 31]), 1);
+        uint8x16_t b1 = vextq_u8(p1.val[0], vdupq_n_u8(r1[x + 31]), 1);
+        uint8x16_t b2 = vextq_u8(p2.val[0], vdupq_n_u8(r2[x + 31]), 1);
+        uint16x8_t ca_lo = vaddq_u16(vaddl_u8(vget_low_u8(p0.val[0]), vget_low_u8(p2.val[0])), vshll_n_u8(vget_low_u8(p1.val[0]), 1));
+        uint16x8_t cm_lo = vaddq_u16(vaddl_u8(vget_low_u8(p0.val[1]), vget_low_u8(p2.val[1])), vshll_n_u8(vget_low_u8(p1.val[1]), 1));
+        uint16x8_t cb_lo = vaddq_u16(vaddl_u8(vget_low_u8(b0), vget_low_u8(b2)), vshll_n_u8(vget_low_u8(b1), 1));
+        uint16x8_t v_lo  = vaddq_u16(vaddq_u16(ca_lo, cb_lo), vshlq_n_u16(cm_lo, 1));
+        uint16x8_t ca_hi = vaddq_u16(vaddl_high_u8(p0.val[0], p2.val[0]), vshll_high_n_u8(p1.val[0], 1));
+        uint16x8_t cm_hi = vaddq_u16(vaddl_high_u8(p0.val[1], p2.val[1]), vshll_high_n_u8(p1.val[1], 1));
+        uint16x8_t cb_hi = vaddq_u16(vaddl_high_u8(b0, b2), vshll_high_n_u8(b1, 1));
+        uint16x8_t v_hi  = vaddq_u16(vaddq_u16(ca_hi, cb_hi), vshlq_n_u16(cm_hi, 1));
+        vst1q_u8(d + j, vcombine_u8(vrshrn_n_u16(v_lo, 4), vrshrn_n_u16(v_hi, 4)));
     }
 #endif
     for (; j < dw; j++) {
@@ -59,10 +69,11 @@ static inline void qlanes(uint8x8_t f8, uint8x8_t p8, int q, int lo, int hi, uin
     }
     *v8 = vmovn_u16(vreinterpretq_u16_s16(vv)); *d8 = dd;
 }
-/* n targets at F[0], F[2]..: predictors at offsets oa, ob from each target, round up or down.  Returns how many were done (the rest is for the scalar loop) */
+/* n targets at F[0], F[2]..: predictors at offsets oa, ob from each target, round up or down.  Returns how many were done (the rest is for the scalar loop).
+ * Stop 1 element early when ob > 0 so vld1q_u8(Q + 2*k + ob) never reads past the row end. */
 static inline int qrow2(const uint8_t *F, uint8_t *Q, int16_t *D, int oa, int ob, int n, int q, int lo, int hi, int up) {
-    int k; const uint16x8_t LB = vdupq_n_u16(0x00FF);
-    for (k = 0; k + 8 <= n; k += 8) {
+    int k, lim = ob > 0 ? n - 1 : n; const uint16x8_t LB = vdupq_n_u16(0x00FF);
+    for (k = 0; k + 8 <= lim; k += 8) {
         uint8x8_t f8 = vmovn_u16(vreinterpretq_u16_u8(vld1q_u8(F + 2 * k))), a8 = vmovn_u16(vreinterpretq_u16_u8(vld1q_u8(Q + 2 * k + oa))), b8 = vmovn_u16(vreinterpretq_u16_u8(vld1q_u8(Q + 2 * k + ob))), v8; int16x8_t d8; int16x8x2_t dd;
         qlanes(f8, up ? vrhadd_u8(a8, b8) : vhadd_u8(a8, b8), q, lo, hi, &v8, &d8);
         vst1q_u8(Q + 2 * k, vreinterpretq_u8_u16(vbslq_u16(LB, vmovl_u8(v8), vreinterpretq_u16_u8(vld1q_u8(Q + 2 * k)))));
@@ -89,7 +100,7 @@ static inline int qrow1(const uint8_t *F, uint8_t *Q, int16_t *D, int oa, int ob
 static void lat_quant3(const uint8_t *F, int gw, int gh, int qc, int q, int lo, int hi, uint8_t *Q, int16_t *D) {
     int i, j;
     for (i = 0; i < gh; i += 2) for (j = 0; j < gw; j += 2) { int v = iclamp(F[i * gw + j], lo, hi); if (qc > 1) { v = (v + qc / 2) / qc * qc; if (v > hi) v -= qc; } Q[i * gw + j] = (uint8_t)v; D[i * gw + j] = 0; }
-#define QT3(STARTJ, OA, OB) do { int t_ = i * gw + (STARTJ); int done_ = Q_NEON(q) ? qrow2(F + t_, Q + t_, D + t_, OA, OB, (gw - (STARTJ) + 1) / 2, q, lo, hi, 1) : 0; \
+#define QT3(STARTJ, OA, OB) do { int t_ = i * gw + (STARTJ); int done_ = Q_NEON(q) ? qrow2(F + t_, Q + t_, D + t_, OA, OB, (gw - (STARTJ) + 1) / 2, q, lo, hi, 1) : 0; (void)t_; \
         for (j = (STARTJ) + 2 * done_; j < gw; j += 2) { int p = lat_rup(Q[i * gw + j + (OA)], Q[i * gw + j + (OB)]), d = q_delta(F[i * gw + j], p, q), v = p + d * q; while (v < lo) { d++; v += q; } while (v > hi) { d--; v -= q; } Q[i * gw + j] = (uint8_t)v; D[i * gw + j] = (int16_t)d; } } while (0)
     for (i = 0; i < gh; i += 2) QT3(1, -1, 1);
     for (i = 1; i < gh; i += 2) QT3(0, -gw, gw);
@@ -106,35 +117,39 @@ static void lat_quant5(const uint8_t *F, int qc, int qa, int qb, uint8_t *Q, int
     for (i = 0; i < gh; i += 4) for (j = 2; j < gw; j += 4) Q1(i, j, (Q[i * gw + j - 2], Q[i * gw + j + 2]), qa, RU);
     for (i = 2; i < gh; i += 4) for (j = 0; j < gw; j += 4) Q1(i, j, (Q[(i - 2) * gw + j], Q[(i + 2) * gw + j]), qa, RU);
     for (i = 2; i < gh; i += 4) for (j = 2; j < gw; j += 4) Q1(i, j, (Q[i * gw + j - 2], Q[i * gw + j + 2]), qa, RU);
-    for (i = 0; i < gh; i += 2) { int t_ = i * gw + 1, done_ = Q_NEON(qb) ? qrow2(F + t_, Q + t_, D + t_, -1, 1, (gw - 1) / 2, qb, 0, 255, 0) : 0; for (j = 1 + 2 * done_; j < gw; j += 2) Q1(i, j, (Q[i * gw + j - 1], Q[i * gw + j + 1]), qb, RD); }
-    for (i = 1; i < gh; i += 2) { int t_ = i * gw, done_ = Q_NEON(qb) ? qrow1(F + t_, Q + t_, D + t_, -gw, gw, gw, qb, 0, 255, 0) : 0; for (j = done_; j < gw; j++) Q1(i, j, (Q[(i - 1) * gw + j], Q[(i + 1) * gw + j]), qb, RD); }
+    for (i = 0; i < gh; i += 2) { int t_ = i * gw + 1, done_ = Q_NEON(qb) ? qrow2(F + t_, Q + t_, D + t_, -1, 1, (gw - 1) / 2, qb, 0, 255, 0) : 0; (void)t_; for (j = 1 + 2 * done_; j < gw; j += 2) Q1(i, j, (Q[i * gw + j - 1], Q[i * gw + j + 1]), qb, RD); }
+    for (i = 1; i < gh; i += 2) { int t_ = i * gw, done_ = Q_NEON(qb) ? qrow1(F + t_, Q + t_, D + t_, -gw, gw, gw, qb, 0, 255, 0) : 0; (void)t_; for (j = done_; j < gw; j++) Q1(i, j, (Q[(i - 1) * gw + j], Q[(i + 1) * gw + j]), qb, RD); }
 #undef Q1
 #undef RU
 #undef RD
 }
-/* The grids are built in two rounds of jobs: the filtered ones per plane, then the quantised ones */
-static void job_lat_filter(rnv2enc *e, int idx) {
-    int i, j; latgrid *L = e->L;
-    if (idx) {
-        /* chroma base: 4 px grid.  One chroma sample covers 2 px, so grid column j sits on chroma column 2j */
-        const uint8_t *P = idx == 2 ? e->tV : e->tU; uint8_t *C4 = idx == 2 ? L->FV4 : L->FU4, *C8 = idx == 2 ? L->FV8 : L->FU8;
+/* Parallelised lattice filter: 4 horizontal slices of Y F2 (jobs 0..3) + U (4) + V (5), then F2->F4->F8 + quant.
+ * Balances 2+ threads evenly instead of bottlenecking on a single Y job. */
+static void job_lat_f2(rnv2enc *e, int idx) {
+    latgrid *L = e->L; int i;
+    if (idx < 4) {
+        int i0 = (idx * G2H) / 4, i1 = ((idx + 1) * G2H) / 4;
+        for (i = i0; i < i1; i++) {
+            int y = 2 * i; if (y > H - 1) y = H - 1;
+            int ya = y > 0 ? y - 1 : 0, yb = y < H - 1 ? y + 1 : H - 1;
+            tent_row(e->tY + ya * W, e->tY + y * W, e->tY + yb * W, W, L->F2 + i * G2W, G2W);
+        }
+    } else {
+        const uint8_t *P = idx == 5 ? e->tV : e->tU;
+        uint8_t *C4 = idx == 5 ? L->FV4 : L->FU4, *C8 = idx == 5 ? L->FV8 : L->FU8;
         for (i = 0; i < G4H; i++) {
             int y = 4 * i; if (y > H - 1) y = H - 1;
             int ya = y >= 2 ? y - 2 : 0, yb = y + 2 <= H - 1 ? y + 2 : H - 1;
             tent_row(P + ya * CW, P + y * CW, P + yb * CW, CW, C4 + i * G4W, G4W);
         }
         lat_down(C4, G4W, G4H, C8, G8W, G8H);
-        return;
     }
-    /* base: tent at full resolution onto the 2 px grid */
-    for (i = 0; i < G2H; i++) {
-        int y = 2 * i; if (y > H - 1) y = H - 1;
-        int ya = y > 0 ? y - 1 : 0, yb = y < H - 1 ? y + 1 : H - 1;
-        tent_row(e->tY + ya * W, e->tY + y * W, e->tY + yb * W, W, L->F2 + i * G2W, G2W);
-    }
+}
+static void lat_finish_y(rnv2enc *e) {
+    latgrid *L = e->L; int i, j;
     lat_down(L->F2, G2W, G2H, L->F4, G4W, G4H);
     lat_down(L->F4, G4W, G4H, L->F8, G8W, G8H);
-    if (e->p.lat_sharp > 0) { /* the tent plus linear interpolation blurs more than it has to: pull each level away from the next coarser one */
+    if (e->p.lat_sharp > 0) {
         int s = e->p.lat_sharp;
         for (i = 0; i < G2H; i++) for (j = 0; j < G2W; j++) { int c = L->F4[(i / 2) * G4W + j / 2]; if (!(i & 1) && !(j & 1)) { int v = L->F2[i * G2W + j]; L->F2[i * G2W + j] = (uint8_t)iclamp(v + ((v - c) * s >> 4), 0, 255); } }
         for (i = 0; i < G4H; i += 2) for (j = 0; j < G4W; j += 2) { int c = L->F8[(i / 2) * G8W + j / 2], v = L->F4[i * G4W + j]; L->F4[i * G4W + j] = (uint8_t)iclamp(v + ((v - c) * s >> 4), 0, 255); }
@@ -272,21 +287,33 @@ static void lat_recon(const rnv2enc *e, int b, int d, uint8_t *o) {
 #else
 #define lat_recon lat_recon_s
 #endif
-/* bits of the points a LAT block adds when its neighbours are LAT of the same density: the estimate the mode decision uses (the frame total is exact) */
+/* bits of the points a LAT block adds.  Accounts for neighbours that are guaranteed non-LAT (frame borders, forced SKIP, or glass-clean valid==2 blocks). */
 static int lat_bits_est(const rnv2enc *e, int b, int d) {
     const latgrid *L = e->L; int bx = b % BW, by = b / BW, bits = 0, i, j;
+    int noL = bx == 0 || e->forced[b - 1] || e->dc[b - 1].valid == 2;
+    int noT = by == 0 || e->forced[b - BW] || e->dc[b - BW].valid == 2;
+    int noTL = noL && noT && (bx == 0 || by == 0 || e->forced[b - BW - 1] || e->dc[b - BW - 1].valid == 2);
+    int noTR = noT && (by == 0 || bx == BW - 1 || e->forced[b - BW + 1] || e->dc[b - BW + 1].valid == 2);
 #define SE(v) ue_len(se_map(v))
     if (d == 0) {
         const uint8_t *Q = L->QY8; int s = by * G8W + bx;
         bits += SE(Q[s + G8W + 1] - (Q[s + G8W] + Q[s + 1] - Q[s]));
         Q = L->FU8; bits += SE(Q[s + G8W + 1] - (Q[s + G8W] + Q[s + 1] - Q[s]));
         Q = L->FV8; bits += SE(Q[s + G8W + 1] - (Q[s + G8W] + Q[s + 1] - Q[s]));
+        if (noTL) bits += 21;
+        if (noL) bits += 18;
+        if (noTR) bits += 18;
     } else if (d == 1) {
         const uint8_t *Q = L->QY4; int t = 2 * by * G4W + 2 * bx, s = by * G8W + bx;
         bits += SE(Q[t + 2 * G4W + 2] - (Q[t + 2 * G4W] + Q[t + 2] - Q[t]));
         bits += SE(L->DY4[t + G4W + 2]) + SE(L->DY4[t + 2 * G4W + 1]) + SE(L->DY4[t + G4W + 1]);
+        if (noT) bits += SE(L->DY4[t + 1]);
+        if (noL) bits += SE(L->DY4[t + G4W]);
         Q = L->FU8; bits += SE(Q[s + G8W + 1] - (Q[s + G8W] + Q[s + 1] - Q[s]));
         Q = L->FV8; bits += SE(Q[s + G8W + 1] - (Q[s + G8W] + Q[s + 1] - Q[s]));
+        if (noTL) bits += 21;
+        if (noL) bits += 18;
+        if (noTR) bits += 18;
     } else {
         const uint8_t *Q = L->QY2; int t = 4 * by * G2W + 4 * bx, tc = 2 * by * G4W + 2 * bx;
         bits += SE((Q[t + 4 * G2W + 4] - (Q[t + 4 * G2W] + Q[t + 4] - Q[t])) / RNV3_QC2);
@@ -511,22 +538,49 @@ static void btc_first(const btcctx *c, btcinfo *t2, uint8_t *m2, btcinfo *t4) {
     }
 }
 /* BTC4: for each pixel of a pair only the two luma levels around it are tried, then least-squares endpoints */
+#ifdef __ARM_NEON
+static inline int32x4_t lut4_u8(uint8x8_t tab, int32x4_t idx) {
+    uint8x8_t i8 = vmovn_u16(vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(idx)), vdup_n_u16(0)));
+    return vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vtbl1_u8(tab, i8)))));
+}
+#endif
 static void btc_full(const btcctx *c, btcinfo *t4, uint8_t *m4) {
     int32_t Ya[32] __attribute__((aligned(16))), Yb[32] __attribute__((aligned(16))), Ua[32] __attribute__((aligned(16))), Va[32] __attribute__((aligned(16))); int i, it, r;
+#ifdef __ARM_NEON
+    static const uint8_t WY8[8] = {0, 3, 5, 8, 0, 0, 0, 0}, WC8[8] = {0, 1, 3, 4, 5, 7, 8, 0};
+    const uint8x8_t wy_t = vld1_u8(WY8), wc_t = vld1_u8(WC8);
+#else
     static const v4i WY = {0, 3, 5, 8}, WC0 = {0, 1, 3, 4}, WC1 = {5, 7, 8, 0};
+#endif
     for (i = 0; i < 32; i++) { Ya[i] = c->Y0[i]; Yb[i] = c->Y1[i]; Ua[i] = c->U[i]; Va[i] = c->V[i]; }
     for (it = 0; it < 3; it++) {
-        int Y[4], U[7], V[7], up = t4->c[1] >= t4->c[0]; v4i aw = {0}, aw2 = {0}, awy = {0}, ac = {0}, ac2 = {0}, acu = {0}, acv = {0}, Yv, U0, U1, V0, V1;
+        int Y[4], U[7], V[7], up = t4->c[1] >= t4->c[0]; v4i aw = {0}, aw2 = {0}, awy = {0}, ac = {0}, ac2 = {0}, acu = {0}, acv = {0};
+#ifdef __ARM_NEON
+        uint8_t yb_[8] = {0}, ub_[8] = {0}, vb_[8] = {0}; uint8x8_t yt, ut, vt;
+#else
+        v4i Yv, U0, U1, V0, V1;
+#endif
         btc4_y(t4->c[0], t4->c[1], Y); btc4_c(t4->c[2], t4->c[3], U); btc4_c(t4->c[4], t4->c[5], V);
+#ifdef __ARM_NEON
+        for (i = 0; i < 4; i++) yb_[i] = (uint8_t)Y[i];
+        for (i = 0; i < 7; i++) { ub_[i] = (uint8_t)U[i]; vb_[i] = (uint8_t)V[i]; }
+        yt = vld1_u8(yb_); ut = vld1_u8(ub_); vt = vld1_u8(vb_);
+#else
         Yv = (v4i){Y[0], Y[1], Y[2], Y[3]}; U0 = (v4i){U[0], U[1], U[2], U[3]}; U1 = (v4i){U[4], U[5], U[6], 0}; V0 = (v4i){V[0], V[1], V[2], V[3]}; V1 = (v4i){V[4], V[5], V[6], 0};
+#endif
         for (r = 0; r < 8; r++) {
             const v4i ya = *(const v4i *)(Ya + 4 * r), yb = *(const v4i *)(Yb + 4 * r), ua = *(const v4i *)(Ua + 4 * r), va = *(const v4i *)(Va + 4 * r);
             /* levels around ya, yb.  Y is monotonic in the index, either way up */
             v4i ka = up ? -((ya > Y[1]) + (ya > Y[2])) : -((ya < Y[1]) + (ya < Y[2])), kb = up ? -((yb > Y[1]) + (yb > Y[2])) : -((yb < Y[1]) + (yb < Y[2]));
             v4i ka1 = ka + 1, kb1 = kb + 1, s0 = ka + kb, s1 = s0 + 1, s2 = s0 + 2;
+#ifdef __ARM_NEON
+            v4i da0 = ya - (v4i)lut4_u8(yt, (int32x4_t)ka), da1 = ya - (v4i)lut4_u8(yt, (int32x4_t)ka1), db0 = yb - (v4i)lut4_u8(yt, (int32x4_t)kb), db1 = yb - (v4i)lut4_u8(yt, (int32x4_t)kb1);
+            v4i du0 = ua - (v4i)lut4_u8(ut, (int32x4_t)s0), dv0 = va - (v4i)lut4_u8(vt, (int32x4_t)s0), du1 = ua - (v4i)lut4_u8(ut, (int32x4_t)s1), dv1 = va - (v4i)lut4_u8(vt, (int32x4_t)s1), du2 = ua - (v4i)lut4_u8(ut, (int32x4_t)s2), dv2 = va - (v4i)lut4_u8(vt, (int32x4_t)s2);
+#else
             v4i da0 = ya - __builtin_shuffle(Yv, ka), da1 = ya - __builtin_shuffle(Yv, ka1), db0 = yb - __builtin_shuffle(Yv, kb), db1 = yb - __builtin_shuffle(Yv, kb1);
-            v4i ea0 = da0 * da0, ea1 = da1 * da1, eb0 = db0 * db0, eb1 = db1 * db1;
             v4i du0 = ua - __builtin_shuffle(U0, U1, s0), dv0 = va - __builtin_shuffle(V0, V1, s0), du1 = ua - __builtin_shuffle(U0, U1, s1), dv1 = va - __builtin_shuffle(V0, V1, s1), du2 = ua - __builtin_shuffle(U0, U1, s2), dv2 = va - __builtin_shuffle(V0, V1, s2);
+#endif
+            v4i ea0 = da0 * da0, ea1 = da1 * da1, eb0 = db0 * db0, eb1 = db1 * db1;
             v4i c0 = (du0 * du0 + dv0 * dv0) * 2, c1 = (du1 * du1 + dv1 * dv1) * 2, c2 = (du2 * du2 + dv2 * dv2) * 2;
             v4i best = ea0 + eb0 + c0, q0 = ka, q1 = kb, d_, m;
             d_ = ea0 + eb1 + c1; m = d_ < best; best = (d_ & m) | (best & ~m); q1 = (kb1 & m) | (q1 & ~m);
@@ -534,7 +588,11 @@ static void btc_full(const btcctx *c, btcinfo *t4, uint8_t *m4) {
             d_ = ea1 + eb1 + c2; m = d_ < best; q0 = (ka1 & m) | (q0 & ~m); q1 = (kb1 & m) | (q1 & ~m);
             if (it == 2) { v4i bi = (q0 << 2) | q1; m4[2 * r] = (uint8_t)(bi[0] << 4 | bi[1]); m4[2 * r + 1] = (uint8_t)(bi[2] << 4 | bi[3]); }
             else {
+#ifdef __ARM_NEON
+                v4i w0 = (v4i)lut4_u8(wy_t, (int32x4_t)q0), w1 = (v4i)lut4_u8(wy_t, (int32x4_t)q1), wc = (v4i)lut4_u8(wc_t, (int32x4_t)(q0 + q1));
+#else
                 v4i w0 = __builtin_shuffle(WY, q0), w1 = __builtin_shuffle(WY, q1), wc = __builtin_shuffle(WC0, WC1, q0 + q1);
+#endif
                 aw += w0 + w1; aw2 += w0 * w0 + w1 * w1; awy += w0 * ya + w1 * yb;
                 ac += wc; ac2 += wc * wc; acu += wc * ua; acv += wc * va;
             }
@@ -548,6 +606,48 @@ static void btc_full(const btcctx *c, btcinfo *t4, uint8_t *m4) {
     }
 }
 /* the two pixel blocks look the same on the panel (q666): nothing visible to fix */
+#ifdef __ARM_NEON
+static inline void ge_offs(uint8x8_t u8, uint8x8_t v8, int16x8_t *oR, int16x8_t *oG, int16x8_t *oB) {
+    static const int16_t CO_[8] = {-22554, 18734, 13172, 25297, 0, 0, 0, 0};
+    const int16x8_t C = vld1q_s16(CO_), K128 = vdupq_n_s16(128);
+    int16x8_t uu = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), K128), vv = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), K128);
+    int16x4_t ul = vget_low_s16(uu), uh = vget_high_s16(uu), vl = vget_low_s16(vv), vh = vget_high_s16(vv);
+    *oR = vaddq_s16(vv, vqrdmulhq_laneq_s16(vv, C, 2));
+    *oB = vaddq_s16(uu, vqrdmulhq_laneq_s16(uu, C, 3));
+    *oG = vsubq_s16(vcombine_s16(vrshrn_n_s32(vmlal_laneq_s16(vmull_laneq_s16(ul, C, 0), vl, C, 1), 16),
+                                 vrshrn_n_s32(vmlal_laneq_s16(vmull_laneq_s16(uh, C, 0), vh, C, 1), 16)), vv);
+}
+static int glass_equal(const uint8_t *A, const uint8_t *B) {
+    const uint8x16_t M = vdupq_n_u8(0xFC); int g;
+    /* 4 groups of 8 chroma pairs = 2 rows per group (even/odd luma subblocks) */
+    for (g = 0; g < 4; g++) {
+        int sbc = g >> 1, r0 = (g & 1) * 8;
+        uint8x8_t ua = vld1_u8(A + 64 + 16 * sbc + r0), va = vld1_u8(A + 96 + 16 * sbc + r0);
+        uint8x8_t ub = vld1_u8(B + 64 + 16 * sbc + r0), vb = vld1_u8(B + 96 + 16 * sbc + r0);
+        int16x8_t oRa, oGa, oBa, oRb, oGb, oBb;
+        /* Gather the 16 luma pixels for these 2 rows: left half from sb 2*sbc, right half from sb 2*sbc+1 */
+        int sbL = 2 * sbc, sbR = sbL + 1;
+        uint32x4_t ya_l = vld1q_u32((const uint32_t *)(A + 16 * sbL)), ya_r = vld1q_u32((const uint32_t *)(A + 16 * sbR));
+        uint32x4_t yb_l = vld1q_u32((const uint32_t *)(B + 16 * sbL)), yb_r = vld1q_u32((const uint32_t *)(B + 16 * sbR));
+        uint32x2_t la = g & 1 ? vget_high_u32(ya_l) : vget_low_u32(ya_l), ra = g & 1 ? vget_high_u32(ya_r) : vget_low_u32(ya_r);
+        uint32x2_t lb = g & 1 ? vget_high_u32(yb_l) : vget_low_u32(yb_l), rb = g & 1 ? vget_high_u32(yb_r) : vget_low_u32(yb_r);
+        uint8x16_t ya = vreinterpretq_u8_u32(vcombine_u32(vzip1_u32(la, ra), vzip2_u32(la, ra)));
+        uint8x16_t yb = vreinterpretq_u8_u32(vcombine_u32(vzip1_u32(lb, rb), vzip2_u32(lb, rb)));
+        uint8x16x2_t pa = vuzpq_u8(ya, ya), pb = vuzpq_u8(yb, yb);
+        int16x8_t ya0 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(pa.val[0]))), ya1 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(pa.val[1])));
+        int16x8_t yb0 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(pb.val[0]))), yb1 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(pb.val[1])));
+        uint8x16_t d;
+        ge_offs(ua, va, &oRa, &oGa, &oBa);
+        ge_offs(ub, vb, &oRb, &oGb, &oBb);
+#define GE_CH(oa, ob) veorq_u8(vcombine_u8(vqmovun_s16(vaddq_s16(ya0, (oa))), vqmovun_s16(vaddq_s16(ya1, (oa)))), \
+                               vcombine_u8(vqmovun_s16(vaddq_s16(yb0, (ob))), vqmovun_s16(vaddq_s16(yb1, (ob)))))
+        d = vandq_u8(vorrq_u8(vorrq_u8(GE_CH(oRa, oRb), GE_CH(oGa, oGb)), GE_CH(oBa, oBb)), M);
+#undef GE_CH
+        if (vmaxvq_u8(d)) return 0;
+    }
+    return 1;
+}
+#else
 static int glass_equal(const uint8_t *A, const uint8_t *B) {
     /* SB layout: luma at 0..63, Cb 64..95, Cr 96..127.  Chroma sample i (4x8) maps to luma pixels through the same subblock order */
     int r, x;
@@ -564,3 +664,4 @@ static int glass_equal(const uint8_t *A, const uint8_t *B) {
     }
     return 1;
 }
+#endif

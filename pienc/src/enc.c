@@ -43,15 +43,15 @@ enum { CY_FRAME = 20000, CY_SKIP = 6, CY_MEM = 306, CY_SKIPCOPY = 100 + 306, CY_
        CY_MC_H = 646, CY_MC_V = 318, CY_MC_HV = 924, CY_HALF_MEM = 38, CY_ZRES = 100 + 306, CY_FILL = 54 + 306,
        CY_RAW = 150 + 306 + 77, CY_COEF = 55, CY_IWHT_FULL = 218, CY_IWHT_BASE = 20, CY_IWHT_PER = 16, CY_DC = 30,
        CY_ADD_Y = 184, CY_ADD_YDC = 152, CY_ADD_C4 = 207, CY_ADD_C4DC = 177,
-       CY_LAT8 = 784, CY_LAT4 = 1016, CY_LAT2 = 2047, CY_BTC4 = 991, CY_BTC2 = 792, CY_DITH = 70 }; /* LAT / BTC: qemu instruction counts per block (enc3/sh/sim/table_final2.txt) + CY_MEM - CY_HDR */ /* LAT / BTC: estimates, include CY_MEM */
+       CY_LAT8 = 784, CY_LAT4 = 1016, CY_LAT2 = 2047, CY_BTC4 = 991, CY_BTC2 = 792, CY_DITH = 70 }; /* RNV3: qemu insns + CY_MEM - CY_HDR */
 static const int WSB[8] = {20, 20, 20, 20, 44, 44, 33, 33}; /* 1, 2.2, 1.65 (rnv2.WCB/WCR) x20 */
 #define DSCALE 320.0                                         /* pd8 is x16, weights x20 */
 #define MAXG 8
 #define BURST_QP_OCT 5.0 /* qp per halving of the frame size around qp 15-30, measured on fades: 4.8 */
 
 typedef struct { int c[6]; } btcinfo; /* y0 y1 u0 u1 v0 v1 */
-typedef struct { uint8_t F2[401 * 241], F4[201 * 121], F8[101 * 61], FU4[201 * 121], FV4[201 * 121], FU8[101 * 61], FV8[101 * 61], QY8[101 * 61], QY4[201 * 121], QY2[401 * 241], QU4[201 * 121], QV4[201 * 121];
-                 int16_t DY4[201 * 121], DY2[401 * 241], DU4[201 * 121], DV4[201 * 121]; } latgrid;
+typedef struct { uint8_t F2[401 * 241 + 16], F4[201 * 121 + 16], F8[101 * 61 + 16], FU4[201 * 121 + 16], FV4[201 * 121 + 16], FU8[101 * 61 + 16], FV8[101 * 61 + 16], QY8[101 * 61 + 16], QY4[201 * 121 + 16], QY2[401 * 241 + 16], QU4[201 * 121 + 16], QV4[201 * 121 + 16];
+                 int16_t DY4[201 * 121 + 16], DY2[401 * 241 + 16], DU4[201 * 121 + 16], DV4[201 * 121 + 16]; } latgrid;
 typedef struct {
     btcinfo btc[2]; uint8_t m4[16], m2[8];  /* btc[0] = BTC4, btc[1] = BTC2 */
     uint8_t fill[3];
@@ -99,8 +99,8 @@ struct rnv2enc {
     uint8_t skq[NB]; double skmu[NB]; int qp0; double mu0; /* static-skip validity: (qp, mu, level) of the last evaluated SKIP */
     int16_t prev_mv[NB][2], mv0[NB][2], mv1[NB][2];
     uint32_t mc0[NB], mc1[NB];
-    blkstat *bs; blkdec *bd; blkdc *dc; dcand *dcp; uint8_t smp[NB]; uint16_t sact[NB]; int nsact; double lam_est, nu_est, lam_gate, nu_gate, rslope; int burst; /* blocks of the lambda sample; this frame's lambda from it */
-    double fill, rate_pf, buf, mu; int qp, fn;
+    blkstat *bs; blkdec *bd; blkdc *dc; dcand *dcp; uint8_t smp[NB]; uint16_t sact[NB]; int nsact; double lam_est, nu_est, lam_gate, nu_gate, lam_res, nu_res, rslope; int burst; /* blocks of the lambda sample; this frame's lambda from it */
+    double fill, fill_pre, rate_pf, buf, mu; int qp, fn, fill_init;
     double pend_dt, dtf; int since_spill; /* rnv2enc_set_elapsed; frames since the last deliberate spill */
     /* headroom-driven quality: operating point ladder lvl 0 (near-exact) .. nlev-1 (= --lamk/--kappa/--thr) */
     int nlev, lvl, alvl, l0cool, since; double lamk; uint8_t skl[NB];
@@ -123,10 +123,9 @@ struct rnv2enc {
     uint16_t hx0[BH], hx1[BH];        /* x range of the blocks written to each band (half-pel update range) */
     double lastn, bmu;
     tone_pal pal[PAL_MAX]; int npal;
-    uint8_t *drgb, rng[NB], dith[NB]; /* --dither: source with the static pattern, per-block channel range, blocks dithered now */
+    uint8_t rng[NB], dith[NB]; /* --dither: per-block channel range, blocks dithered now */
     int kl0;                          /* last key at level 0: 0 unknown, 1 fitted, 2 did not fit */
     double pbpa, pkey; int pq, pkq;    /* bytes per active block / of the last key at the classic point, at qp pq / pkq: first-qp prediction */
-    blkstat *bs2; int bs2_cls, bs2_qp; /* the other analysis class, kept so a failed level-0 probe does not re-run the level-1 analysis */
     latgrid *L; int q4, q2a, q2b, q4c; uint8_t clean[NB]; double lamp, mup, szrat, lamb; int lat_ok; blkdec *bd2, *bd3; void *fillc;
 };
 
@@ -228,18 +227,81 @@ static inline void gather_blk(const uint8_t *Y, const uint8_t *U, const uint8_t 
 static inline void scatter_blk(uint8_t *Y, uint8_t *U, uint8_t *V, int b, const uint8_t *s) {
     int x0 = (b % BW) * 8, y0 = (b / BW) * 8, r;
     uint8_t *py = Y + y0 * W + x0, *pu = U + y0 * CW + x0 / 2, *pv = V + y0 * CW + x0 / 2;
+#ifdef __ARM_NEON
+    int g;
+    for (g = 0; g < 2; g++) {
+        const uint8_t *sy = s + 32 * g, *su = s + 64 + 16 * g, *sv = s + 96 + 16 * g;
+        uint32x4_t l = vld1q_u32((const uint32_t *)sy), rt = vld1q_u32((const uint32_t *)(sy + 16));
+        uint8x16_t r01 = vreinterpretq_u8_u32(vzip1q_u32(l, rt)), r23 = vreinterpretq_u8_u32(vzip2q_u32(l, rt));
+        vst1_u8(py, vget_low_u8(r01)); vst1_u8(py + W, vget_high_u8(r01));
+        vst1_u8(py + 2 * W, vget_low_u8(r23)); vst1_u8(py + 3 * W, vget_high_u8(r23));
+        py += 4 * W;
+        for (r = 0; r < 4; r++, pu += CW, pv += CW) { memcpy(pu, su + 4 * r, 4); memcpy(pv, sv + 4 * r, 4); }
+    }
+#else
     for (r = 0; r < 8; r++, py += W, pu += CW, pv += CW) {
         const uint8_t *d = s + ((r >> 2) * 2) * 16 + (r & 3) * 4;
         memcpy(py, d, 4); memcpy(py + 4, d + 16, 4);
         memcpy(pu, s + 64 + (r >> 2) * 16 + (r & 3) * 4, 4); memcpy(pv, s + 96 + (r >> 2) * 16 + (r & 3) * 4, 4);
     }
+#endif
 }
 static inline const uint8_t *yplane(const rnv2enc *e, int f) { return f ? e->HP[0][f - 1] : e->R[e->rb][0]; }
 static inline const uint8_t *cplane(const rnv2enc *e, int c, int f) { return f ? e->HP[c][f - 1] : e->R[e->rb][c]; }
+#ifdef __ARM_NEON
+/* On-the-fly half-pel gather directly from the integer reference plane: avoids maintaining 2.3 MB of HP planes in L2. */
+static inline void gather_y_hp(const uint8_t *p, int stride, int fx, int fy, uint8_t *o) {
+    uint8x8_t row[8]; int r;
+    if (!fx && !fy) { gather_y(p, stride, o); return; }
+    if (!fy) {
+        for (r = 0; r < 8; r++, p += stride) row[r] = vrhadd_u8(vld1_u8(p), vld1_u8(p + 1));
+    } else {
+        uint8x8_t a = fx ? vrhadd_u8(vld1_u8(p), vld1_u8(p + 1)) : vld1_u8(p);
+        for (r = 0; r < 8; r++) {
+            const uint8_t *pn = p + (r + 1) * stride;
+            uint8x8_t n = fx ? vrhadd_u8(vld1_u8(pn), vld1_u8(pn + 1)) : vld1_u8(pn);
+            row[r] = vrhadd_u8(a, n); a = n;
+        }
+    }
+    for (r = 0; r < 2; r++, o += 32) {
+        uint32x4_t a = vreinterpretq_u32_u8(vcombine_u8(row[4 * r], row[4 * r + 1]));
+        uint32x4_t c = vreinterpretq_u32_u8(vcombine_u8(row[4 * r + 2], row[4 * r + 3]));
+        vst1q_u32((uint32_t *)o, vuzp1q_u32(a, c)); vst1q_u32((uint32_t *)(o + 16), vuzp2q_u32(a, c));
+    }
+}
+static inline void gather_c_hp(const uint8_t *p, int stride, int fx, int fy, uint8_t *o) {
+    int r;
+    if (!fx && !fy) { gather_c(p, stride, o); return; }
+    if (!fy) {
+        for (r = 0; r < 8; r++, p += stride) {
+            uint8x8_t v = vrhadd_u8(vld1_u8(p), vld1_u8(p + 1));
+            uint32_t w = vget_lane_u32(vreinterpret_u32_u8(v), 0);
+            memcpy(o + (r >> 2) * 16 + (r & 3) * 4, &w, 4);
+        }
+    } else {
+        uint8x8_t a = fx ? vrhadd_u8(vld1_u8(p), vld1_u8(p + 1)) : vld1_u8(p);
+        for (r = 0; r < 8; r++) {
+            const uint8_t *pn = p + (r + 1) * stride;
+            uint8x8_t n = fx ? vrhadd_u8(vld1_u8(pn), vld1_u8(pn + 1)) : vld1_u8(pn);
+            uint32_t w = vget_lane_u32(vreinterpret_u32_u8(vrhadd_u8(a, n)), 0);
+            memcpy(o + (r >> 2) * 16 + (r & 3) * 4, &w, 4);
+            a = n;
+        }
+    }
+}
+#endif
 /* motion-compensated prediction (rnv.pred_luma / pred_chroma = decoder packed MC), mv valid */
 static void mc_pred(const rnv2enc *e, int b, int mx, int my, uint8_t *o) {
     int x0 = (b % BW) * 8, y0 = (b / BW) * 8, ix = mx >> 1, fx = mx & 1, iy = my >> 1, fy = my & 1;
     int fxc = fx & (ix & 1), cx = x0 / 2 + (ix >> 1), y = y0 + iy;
+#ifdef __ARM_NEON
+    if (e->p.simd) {
+        gather_y_hp(e->R[e->rb][0] + y * W + x0 + ix, W, fx, fy, o);
+        gather_c_hp(e->R[e->rb][1] + y * CW + cx, CW, fxc, fy, o + 64);
+        gather_c_hp(e->R[e->rb][2] + y * CW + cx, CW, fxc, fy, o + 96);
+        return;
+    }
+#endif
     gather_y(yplane(e, fy * 2 + fx) + y * W + x0 + ix, W, o);
     gather_c(cplane(e, 1, fy * 2 + fxc) + y * CW + cx, CW, o + 64);
     gather_c(cplane(e, 2, fy * 2 + fxc) + y * CW + cx, CW, o + 96);
@@ -676,8 +738,8 @@ static inline uint32_t me_cost(const rnv2enc *e, int x0, int y0, const uint8_t *
             }
             acc = vdupq_n_u16(0);
             for (r = 0; r < 8; r++, a = n) {
-                n = fx ? vrhadd_u8(vld1_u8(ref + (r + 1) * W), vld1_u8(ref + (r + 1) * W + 1)) : vld1_u8(ref + (r + 1) * W);
                 if (r == 4 && (h = vaddlvq_u16(acc) + mc) >= lim) return h;
+                n = fx ? vrhadd_u8(vld1_u8(ref + (r + 1) * W), vld1_u8(ref + (r + 1) * W + 1)) : vld1_u8(ref + (r + 1) * W);
                 acc = vabal_u8(acc, vld1_u8(src + r * W), vrhadd_u8(a, n));
             }
             return vaddlvq_u16(acc) + mc;
@@ -739,11 +801,11 @@ static void job_me_init(rnv2enc *e, int row) {
 static void job_me_pass(rnv2enc *e, int row) { /* Jacobi: reads pass input (mv0/mc0 or mv1/mc1), writes the other */
     static const int8_t P12[12][2] = {{2, 0}, {-2, 0}, {0, 2}, {0, -2}, {2, 2}, {-2, -2}, {2, -2}, {-2, 2}, {4, 0}, {-4, 0}, {0, 4}, {0, -4}};
     static const int8_t P8[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
-    int16_t (*mi)[2] = (e->pass & 1) ? e->mv1 : e->mv0, (*mo)[2] = (e->pass & 1) ? e->mv0 : e->mv1;
-    uint32_t *ci = (e->pass & 1) ? e->mc1 : e->mc0, *co = (e->pass & 1) ? e->mc0 : e->mc1;
-    int last = e->pass == (e->p.me_level >= 1 ? 1 : 0), b, i;
-    const uint8_t *pc = e->mchg[e->pass & 1]; uint8_t *oc = e->mchg[(e->pass & 1) ^ 1]; int fast = e->p.me_level == 2;
-    if (fast && e->pass == 0) { b = row * BW; memcpy(mo[b], mi[b], BW * sizeof mo[0]); memcpy(co + b, ci + b, BW * sizeof co[0]); memset(oc + b, 1, BW); return; } /* one neighbour pass, the last */
+    int fast = e->p.me_level == 2;
+    int16_t (*mi)[2] = (!fast && (e->pass & 1)) ? e->mv1 : e->mv0, (*mo)[2] = (!fast && (e->pass & 1)) ? e->mv0 : e->mv1;
+    uint32_t *ci = (!fast && (e->pass & 1)) ? e->mc1 : e->mc0, *co = (!fast && (e->pass & 1)) ? e->mc0 : e->mc1;
+    int last = fast || e->pass == (e->p.me_level >= 1 ? 1 : 0), b, i;
+    const uint8_t *pc = e->mchg[e->pass & 1]; uint8_t *oc = e->mchg[(e->pass & 1) ^ 1];
     for (b = row * BW; b < (row + 1) * BW; b++) {
         int x0_ = (b - row * BW) * 8, y0_ = row * 8;
         const uint8_t *src = e->tY + y0_ * W + x0_;
@@ -752,7 +814,7 @@ static void job_me_pass(rnv2enc *e, int row) { /* Jacobi: reads pass input (mv0/
             int ox_ = bx_, oy_ = by_; uint64_t vis_ = 1ull << 36; /* the block mv itself is already costed */
             /* Jacobi fixed point: if neither this block nor a neighbour changed in the previous pass, the
                neighbour + 12-point step would reproduce the previous result exactly -> skip it */
-            int same = e->pass > 0 && !pc[b] && (bxr == 0 || !pc[b - 1]) && (bxr == BW - 1 || !pc[b + 1]) &&
+            int same = !fast && e->pass > 0 && !pc[b] && (bxr == 0 || !pc[b - 1]) && (bxr == BW - 1 || !pc[b + 1]) &&
                        (byr == 0 || !pc[b - BW]) && (byr == BH - 1 || !pc[b + BW]);
             if (!same) {
                 if (bxr > 0) TRY(mi[b - 1][0], mi[b - 1][1]);
@@ -867,9 +929,8 @@ static void analyse_block(rnv2enc *e, int b, int *ncand) {
     /* the same error shows more on a smooth block than in texture: steer bits there.  pw 1 from a range of 48 up, pw_max at 6 and below */
     { int ra = ry > rc ? ry : rc; double pw = ra >= 48 ? 1.0 : ra <= 6 ? e->p.pw_max : 1.0 + (e->p.pw_max - 1.0) * (48 - ra) / 42.0; h->ipw = (float)(1.0 / pw); }
     if (!e->key && !e->burst && e->p.force_mode <= 0) {
-        /* Last frame's lambda and nu, with room for them to fall.  A subblock whose whole error is less than one coefficient costs cannot be worth coding, whatever its residual looks like: skip the candidate if none is.
-         * And a candidate cannot win if the plain prediction beats its bits and cycles alone */
-        const float lg = (float)(RES_GATE_LAM * e->lamp) * h->ipw, ng = (float)(RES_GATE_LAM * e->mup) * h->ipw, jp = h->Jdm + lg * (3 + h->mvbits) + ng * (CY_HDR + h->mcc), js = h->Jds + lg + ng * h->cskip, j0 = jp < js ? jp : js;
+        /* Conservative residual gate using nact-adjusted lambda/nu (lam_res/nu_res) so settling frames after a burst don't prune away sharpening residuals. */
+        const float lg = (float)(RES_GATE_LAM * e->lam_res) * h->ipw, ng = (float)(RES_GATE_LAM * e->nu_res) * h->ipw, jp = h->Jdm + lg * (3 + h->mvbits) + ng * (CY_HDR + h->mcc), js = h->Jds + lg + ng * h->cskip, j0 = jp < js ? jp : js;
         const double sbmin = (double)(lg * RES_SB_BITS + ng * RES_SB_CYC) * DSCALE;
         const uint32_t *dv[3]; dv[0] = dm; dv[1] = ds; dv[2] = di;
         for (c = 0; c < 3; c++) if (!(c == 0 && !has_mc)) {
@@ -887,7 +948,35 @@ static void analyse_block(rnv2enc *e, int b, int *ncand) {
         KC(3, 1), e->k->fwd8(S, pr, T);
         nz = quant_bits(e, T, c == 2 ? qa : qi, s->L3[c], cbits, ccyc);
         if (nz) {
-            recon_res(e, s->L3[c], nz, e->step, pr, rec); KC(2, 1), e->k->pd8(S, rec, e->kappa16, e->thr, don);
+            if (nz == 0xFF) {
+                recon_res(e, s->L3[c], nz, e->step, pr, rec); KC(2, 1), e->k->pd8(S, rec, e->kappa16, e->thr, don);
+            } else {
+                /* Masked recon + pd: only compute inverse WHT, addclamp, and distortion on coded subblocks. */
+                for (sb = 0; sb < 8; sb++) if (nz & (1 << sb)) {
+                    int32_t cf[16], R[16]; const int16_t *l_ = s->L3[c] + 16 * sb; const uint8_t *ps = pr + 16 * sb, *ss = S + 16 * sb; uint8_t rc_[16]; int k;
+                    for (k = 0; k < 16; k++) cf[k] = l_[k] * e->step;
+                    KC(4, 1); e->k->iwht(cf, R);
+#ifdef __ARM_NEON
+                    if (e->p.simd) {
+                        uint8x16_t pv = vld1q_u8(ps);
+                        int16x8_t r0 = vcombine_s16(vqmovn_s32(vld1q_s32(R)), vqmovn_s32(vld1q_s32(R + 4)));
+                        int16x8_t r1 = vcombine_s16(vqmovn_s32(vld1q_s32(R + 8)), vqmovn_s32(vld1q_s32(R + 12)));
+                        uint8x16_t rv = vcombine_u8(vqmovun_s16(vqaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(pv))), r0)),
+                                                    vqmovun_s16(vqaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(pv))), r1)));
+                        uint8x16_t a = vabdq_u8(vld1q_u8(ss), rv), m = vqsubq_u8(a, vdupq_n_u8((uint8_t)e->thr));
+#ifdef __ARM_FEATURE_DOTPROD
+                        uint32x4_t aa = vdotq_u32(vdupq_n_u32(0), a, a), mm = vdotq_u32(vdupq_n_u32(0), m, m);
+#else
+                        uint32x4_t aa = vaddq_u32(vpaddlq_u16(vmull_u8(vget_low_u8(a), vget_low_u8(a))), vpaddlq_u16(vmull_high_u8(a, a)));
+                        uint32x4_t mm = vaddq_u32(vpaddlq_u16(vmull_u8(vget_low_u8(m), vget_low_u8(m))), vpaddlq_u16(vmull_high_u8(m, m)));
+#endif
+                        don[sb] = vaddvq_u32(vaddq_u32(vshlq_n_u32(aa, 4), vmulq_n_u32(mm, (uint32_t)e->kappa16)));
+                        continue;
+                    }
+#endif
+                    { uint32_t acc = 0; for (k = 0; k < 16; k++) { int v = ps[k] + R[k], a, m; rc_[k] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); a = abs(ss[k] - rc_[k]); m = a > e->thr ? a - e->thr : 0; acc += (uint32_t)(16 * a * a) + (uint32_t)(e->kappa16 * m * m); } don[sb] = acc; }
+                }
+            }
             for (sb = 0; sb < 8; sb++) { float g = -1; if (nz & (1 << sb)) { g = (float)(WSB[sb] * ((double)doff[sb] - (double)don[sb]) / DSCALE); pos |= g > 0; } dcn->g[sb] = g; dcn->bits[sb] = cbits[sb]; dcn->cyc[sb] = ccyc[sb]; }
             if (pos) { h->cand[c] = (uint16_t)(dcn - e->dcp); dcn++; ++*ncand; } /* no subblock gains at any lambda: the candidate does not exist */
         }
@@ -912,31 +1001,51 @@ static inline float jb_cheap(const rnv2enc *e, const blkdc *h, float lg, float n
     }
     return j;
 }
-/* Luma flat over 2x2 cells of the block itself, chroma exact: what LAT8 and LAT4 cannot beat, because their luma is flat over those cells */
+/* Luma flat over 2x2 cells of the block itself (or 2x2 cell + LAT_DITH when dithering), chroma exact: what LAT8 and LAT4 cannot beat.
+ * Supports dotprod (A76/Pi 5), ARMv8.0 NEON (A72/A53/Pi 4/Pi 3), and scalar. */
 static inline float cell_energy(const rnv2enc *e, const uint8_t *S) {
-#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
-    const uint8x16_t T = vdupq_n_u8((uint8_t)e->thr); uint32x4_t aa = vdupq_n_u32(0), mm = aa; int sb;
+#ifdef __ARM_NEON
+    const uint8x16_t T = vdupq_n_u8((uint8_t)e->thr);
+    static const uint8_t DSUB[16] = {0, 2, 0, 2, 3, 1, 3, 1, 0, 2, 0, 2, 3, 1, 3, 1};
+    const uint8x16_t ds_ = e->p.dither ? vld1q_u8(DSUB) : vdupq_n_u8(0);
+    uint32x4_t aa = vdupq_n_u32(0), mm = aa; int sb;
     for (sb = 0; sb < 4; sb++) {
-        uint8x16_t q = vld1q_u8(S + 16 * sb), v = vrhaddq_u8(q, vreinterpretq_u8_u32(vrev64q_u32(vreinterpretq_u32_u8(q)))), a = vabdq_u8(q, vrhaddq_u8(v, vrev16q_u8(v))), m = vqsubq_u8(a, T);
+        uint8x16_t q = e->p.dither ? vqsubq_u8(vld1q_u8(S + 16 * sb), ds_) : vld1q_u8(S + 16 * sb);
+        uint8x16_t v = vrhaddq_u8(q, vreinterpretq_u8_u32(vrev64q_u32(vreinterpretq_u32_u8(q))));
+        uint8x16_t a = vabdq_u8(q, vrhaddq_u8(v, vrev16q_u8(v))), m = vqsubq_u8(a, T);
+#ifdef __ARM_FEATURE_DOTPROD
         aa = vdotq_u32(aa, a, a); mm = vdotq_u32(mm, m, m);
+#else
+        aa = vaddq_u32(aa, vaddq_u32(vpaddlq_u16(vmull_u8(vget_low_u8(a), vget_low_u8(a))), vpaddlq_u16(vmull_high_u8(a, a))));
+        mm = vaddq_u32(mm, vaddq_u32(vpaddlq_u16(vmull_u8(vget_low_u8(m), vget_low_u8(m))), vpaddlq_u16(vmull_high_u8(m, m))));
+#endif
     }
     return (float)(20 * ((int64_t)16 * vaddvq_u32(aa) + (int64_t)e->kappa16 * vaddvq_u32(mm)) / DSCALE);
 #else
-    uint8_t M[128]; uint32_t d[8]; int sb;
-    memcpy(M + 64, S + 64, 64);
+    uint8_t Q[128], M[128]; uint32_t d[8]; int sb;
+    memcpy(Q + 64, S + 64, 64); memcpy(M + 64, S + 64, 64);
     for (sb = 0; sb < 4; sb++) {
-        const uint8_t *p = S + 16 * sb; uint8_t *m = M + 16 * sb; int k;
-        for (k = 0; k < 16; k += 2) { int k2 = k ^ 4, v0 = (p[k] + p[k2] + 1) >> 1, v1 = (p[k + 1] + p[k2 + 1] + 1) >> 1; m[k] = m[k + 1] = (uint8_t)((v0 + v1 + 1) >> 1); }
+        const uint8_t *p = S + 16 * sb; uint8_t *q = Q + 16 * sb, *m = M + 16 * sb; int k;
+        if (e->p.dither) { for (k = 0; k < 16; k++) { int dv = LAT_DITH[(k >> 2) & 1][k & 1], v_ = p[k] - dv; q[k] = (uint8_t)(v_ > 0 ? v_ : 0); } }
+        else memcpy(q, p, 16);
+        for (k = 0; k < 16; k += 2) { int k2 = k ^ 4, v0 = (q[k] + q[k2] + 1) >> 1, v1 = (q[k + 1] + q[k2 + 1] + 1) >> 1; m[k] = m[k + 1] = (uint8_t)((v0 + v1 + 1) >> 1); }
     }
-    e->k->pd8(S, M, e->kappa16, e->thr, d);
+    e->k->pd8(Q, M, e->kappa16, e->thr, d);
     return (float)(wsum(d) / DSCALE);
 #endif
 }
 /* sum of squared differences of n 16-byte groups */
 static inline int ssd16(const uint8_t *a, const uint8_t *b, int n) {
-#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#ifdef __ARM_NEON
     uint32x4_t s = vdupq_n_u32(0); int i;
-    for (i = 0; i < n; i++) { uint8x16_t d = vabdq_u8(vld1q_u8(a + 16 * i), vld1q_u8(b + 16 * i)); s = vdotq_u32(s, d, d); }
+    for (i = 0; i < n; i++) {
+        uint8x16_t d = vabdq_u8(vld1q_u8(a + 16 * i), vld1q_u8(b + 16 * i));
+#ifdef __ARM_FEATURE_DOTPROD
+        s = vdotq_u32(s, d, d);
+#else
+        s = vaddq_u32(s, vaddq_u32(vpaddlq_u16(vmull_u8(vget_low_u8(d), vget_low_u8(d))), vpaddlq_u16(vmull_high_u8(d, d))));
+#endif
+    }
     return (int)vaddvq_u32(s);
 #else
     int k, s = 0; for (k = 0; k < 16 * n; k++) { int t = a[k] - b[k]; s += t * t; } return s;
@@ -950,7 +1059,8 @@ static inline int ssd16(const uint8_t *a, const uint8_t *b, int n) {
 #define GATE_B4 0.15f   /* BTC4 the same */
 #define LAT2_MINBITS 25
 static void analyse_soft(rnv2enc *e, int b, int gated) {
-    static const int CL_[3] = {CY_LAT8, CY_LAT4, CY_LAT2};
+    const int dith = e->p.dither != 0;
+    const int CL_[3] = {CY_LAT8 + (dith ? CY_DITH : 0), CY_LAT4 + (dith ? CY_DITH : 0), CY_LAT2};
     blkstat *s = &e->bs[b]; blkdc *h = &e->dc[b]; uint8_t S[128], rec[128]; uint32_t dd[8]; int d, k, ry = h->ry, rc = h->rc, skip84 = 0;
     double Dl[3] = {-1, -1, -1}; float ip = h->ipw, lg = (float)e->lam_gate * ip, ng = (float)e->nu_gate * ip, jb = 0, E22 = 0;
     if (!e->p.r3) return;
@@ -958,14 +1068,14 @@ static void analyse_soft(rnv2enc *e, int b, int gated) {
     h->Dlat[0] = h->Dlat[1] = h->Dlat[2] = h->Dbtc[0] = h->Dbtc[1] = INFINITY;
     if (gated) {
         jb = jb_cheap(e, h, lg, ng);
-        if (jb < lg * 8 + ng * (CY_HDR + CY_LAT8)) return; /* within what the cheapest soft block costs in bits and cycles alone, and every other candidate costs more */
+        if (jb < lg * 8 + ng * (CY_HDR + CL_[0])) return; /* within what the cheapest soft block costs in bits and cycles alone */
     }
     gather_blk(e->tY, e->tU, e->tV, b, S);
-    if (gated && !e->p.dither) { E22 = cell_energy(e, S); skip84 = jb < GATE_L84 * E22 + lg * 8 + ng * (CY_HDR + CY_LAT8); }
+    if (gated) { E22 = cell_energy(e, S); skip84 = jb < GATE_L84 * E22 + lg * 8 + ng * (CY_HDR + CL_[0]); }
     if (e->lat_ok) for (d = 0; d < 3; d++) {
         if (d < 2 && skip84) continue;
         if (d > 0 && Dl[d - 1] >= 0 && Dl[d - 1] < 16) break; /* a coarser lattice is already nearly exact */
-        if (d == 2 && gated && jb < GATE_L2 * E22 + lg * LAT2_MINBITS + ng * (CY_HDR + CY_LAT2)) break;
+        if (d == 2 && gated && jb < GATE_L2 * E22 + lg * LAT2_MINBITS + ng * (CY_HDR + CL_[2])) break;
         h->blat[d] = (uint16_t)lat_bits_est(e, b, d);
         if (gated && d > 0 && Dl[d - 1] >= 0 && (lg * (h->blat[d] - h->blat[d - 1]) + ng * (CL_[d] - CL_[d - 1])) > 1.5 * Dl[d - 1]) break; /* even an exact block would not pay for the extra bits and cycles */
         lat_recon(e, b, d, rec); e->k->pd8(S, rec, e->kappa16, e->thr, dd);
@@ -1043,13 +1153,16 @@ static inline void decide_block(const rnv2enc *e, int b, const decpar *q) {
 }
 /* only the active blocks: the decision of a forced block is fixed for the whole frame */
 #define DSLICE 128
-#define DECIDE() run_w(e, job_decide, (e->nact + DSLICE - 1) / DSLICE, e->nact, 256)
+#define DECIDE() run_w(e, job_decide, (e->nact + DSLICE - 1) / DSLICE, e->nact, 512)
 static inline void decide_list(rnv2enc *e, const uint16_t *list, int cnt, int j) {
     int i, n = (j + 1) * DSLICE, dc_ = e->p.dither ? CY_DITH : 0; double l = e->lam, nu = e->lam * e->cmu; decpar q;
     q.lam = (float)l; q.nu = (float)nu;
     q.K[RAW] = e->p.use_raw ? (float)(l * (3 + 1024) + nu * (CY_HDR + CY_RAW)) : INFINITY;
-    q.K[M_LAT8] = (float)(l * 5 + nu * (CY_HDR + CY_LAT8 + dc_)); q.K[M_LAT4] = (float)(l * 5 + nu * (CY_HDR + CY_LAT4 + dc_)); q.K[M_LAT2] = (float)(l * 5 + nu * (CY_HDR + CY_LAT2));
-    q.K[M_BTC4] = (float)(l * (3 + 128 + 16) + nu * (CY_HDR + CY_BTC4)); q.K[M_BTC2] = (float)(l * (4 + 64 + 16) + nu * (CY_HDR + CY_BTC2));
+    q.K[M_LAT8] = (float)(l * 5 + nu * (CY_HDR + CY_LAT8 + dc_));
+    q.K[M_LAT4] = (float)(l * 5 + nu * (CY_HDR + CY_LAT4 + dc_));
+    q.K[M_LAT2] = (float)(l * 5 + nu * (CY_HDR + CY_LAT2));
+    q.K[M_BTC4] = (float)(l * (3 + 128 + 16) + nu * (CY_HDR + CY_BTC4));
+    q.K[M_BTC2] = (float)(l * (4 + 64 + 16) + nu * (CY_HDR + CY_BTC2));
     if (n > cnt) n = cnt;
     for (i = j * DSLICE; i < n; i++) decide_block(e, list[i], &q);
 }
@@ -1058,7 +1171,7 @@ static void job_decide_s(rnv2enc *e, int j) { decide_list(e, e->sact, e->nsact, 
 /* This frame's lambda and nu from a sample of the blocks (all their candidates are in), before the rest of the analysis.  The search below starts from them, and the rest of the analysis gates against them */
 static void sample_eval(rnv2enc *e, double l, double nu, double scale, double cyfix, double rat, double *bits, double *cyc) {
     int64_t sb = 0, sc = 0; int i;
-    e->lam = l; e->cmu = nu / l; run_w(e, job_decide_s, (e->nsact + DSLICE - 1) / DSLICE, e->nsact, 256);
+    e->lam = l; e->cmu = nu / l; run_w(e, job_decide_s, (e->nsact + DSLICE - 1) / DSLICE, e->nsact, 512);
     for (i = 0; i < e->nsact; i++) { const blkdec *d = &e->bd[e->sact[i]]; sb += d->ebits; sc += d->cyc; }
     *bits = (double)sb * scale * rat; *cyc = cyfix + (double)sc * scale;
 }
@@ -1072,8 +1185,12 @@ static void lam_presearch(rnv2enc *e, double lam, double nu, double Tb, double c
         if (lp_ > 0 && b0 > 0 && bp > 0 && l != lp_) { double sl = log(b0 / bp) / log(l / lp_); if (sl < -0.1 && sl > -8) slope = sl; }
         if (eb <= tol && (eb >= 0.9 || l <= LMIN)) { /* the bytes are right: now the cycles, by their price */
             double r = ec / 0.98;
-            if (ec <= tol) break;
-            r *= r; if (n <= 0) n = l * 0.002; n *= cold && r < 1.2 ? 1.2 : r; lo = hi = lp_ = 0;
+            if (ec <= tol) {
+                /* If carried nu left large cycle headroom, relax it right here so job_soft1 does not gate against stale high nu */
+                if (e->p.nu_relax > 0 && n > 0 && ec < 0.85) { n *= e->p.nu_relax; if (n < 1e-4) n = 0; lo = hi = lp_ = 0; continue; }
+                break;
+            }
+            r *= r; if (n <= 0) n = l * 0.002 > 0.02 ? l * 0.002 : 0.02; n *= cold && r < 1.2 ? 1.2 : r; lo = hi = lp_ = 0;
             continue;
         }
         if (eb > tol) lo = l; else hi = l;
@@ -1134,7 +1251,8 @@ static void commit_block(rnv2enc *e, int b) {
         else { memset(P, s->fill[0], 64); memset(P + 64, s->fill[1], 32); memset(P + 96, s->fill[2], 32); }
         recon_res(e, s->L3[d->cand], d->cbp, e->step, P, rec);
     } }
-    { uint8_t S_[128]; gather_blk(e->tY, e->tU, e->tV, b, S_); e->clean[b] = d->mode == RAW ? 1 : (uint8_t)glass_equal(S_, rec); }
+    if (d->mode == RAW) e->clean[b] = 1;
+    else { uint8_t S_[128]; gather_blk(e->tY, e->tU, e->tV, b, S_); e->clean[b] = (uint8_t)(e->p.glass_dead ? glass_equal(S_, rec) : !memcmp(S_, rec, 128)); }
 }
 static void job_commit(rnv2enc *e, int row) { int b; for (b = row * BW; b < (row + 1) * BW; b++) commit_block(e, b); }
 /* after all blocks are committed (MC reads the old reference), write the coded blocks into the single reference */
@@ -1169,6 +1287,22 @@ static void job_halfpel(rnv2enc *e, int idx) { /* idx = 3 components x BH row ba
     }
 }
 
+/* pack one 8x8 RAW block directly from planar tY/tU/tV into 128 bytes of YUY2 in e->s3 */
+static inline void s3_put_raw(rnv2enc *e, int b) {
+    int x0 = (b % BW) * 8, y0 = (b / BW) * 8, r;
+    const uint8_t *py = e->tY + y0 * W + x0, *pu = e->tU + y0 * CW + x0 / 2, *pv = e->tV + y0 * CW + x0 / 2;
+    uint8_t *o;
+    if (e->s3n + 128 > e->s3cap) { size_t nc = e->s3cap * 2; uint8_t *nb = xmalloc(nc); memcpy(nb, e->s3, e->s3n); free(e->s3); e->s3 = nb; e->s3cap = nc; }
+    o = e->s3 + e->s3n;
+    for (r = 0; r < 8; r++, py += W, pu += CW, pv += CW, o += 16) {
+        o[0] = py[0]; o[1] = pu[0]; o[2] = py[1]; o[3] = pv[0];
+        o[4] = py[2]; o[5] = pu[1]; o[6] = py[3]; o[7] = pv[1];
+        o[8] = py[4]; o[9] = pu[2]; o[10] = py[5]; o[11] = pv[2];
+        o[12] = py[6]; o[13] = pu[3]; o[14] = py[7]; o[15] = pv[3];
+    }
+    e->s3n += 128;
+}
+
 /* serial bitstream writer */
 static void write_stream(rnv2enc *e, int qp) {
     int b, run = 0, pmx = 0, pmy = 0, pf[3] = {128, 128, 128}, r3 = e->p.r3; emit_t st;
@@ -1180,7 +1314,8 @@ static void write_stream(rnv2enc *e, int qp) {
         const blkdec *d = &e->bd[b]; int m = d->mode;
         if (m == SKIP) { run++; continue; }
         bw_ue(&e->w0, (uint32_t)run); run = 0;
-        if (r3) bw_put(&e->w0, MCODE3[m][0], MCODE3[m][1]); else bw_put(&e->w0, MCODE2[m][0], MCODE2[m][1]);
+        if (r3) bw_put(&e->w0, MCODE3[m][0], MCODE3[m][1]);
+        else bw_put(&e->w0, MCODE2[m][0], MCODE2[m][1]);
         if (m >= M_LAT8 && m <= M_LAT2) { lat_emit(e, b, m - M_LAT8, &st, &e->w1); continue; }
         if (m == M_BTC4 || m == M_BTC2) {
             int nb = m == M_BTC4 ? 16 : 8;
@@ -1198,23 +1333,7 @@ static void write_stream(rnv2enc *e, int qp) {
             bw_ue(&e->w1, se_map(mx - pmx)); bw_ue(&e->w1, se_map(my - pmy)); pmx = mx; pmy = my;
         }
         if (m == INTRA) { int k; for (k = 0; k < 3; k++) { bw_ue(&e->w1, se_map(e->bs[b].fill[k] - pf[k])); pf[k] = e->bs[b].fill[k]; } }
-        if (m == RAW) {
-            uint8_t S[128]; int r, x;
-            if (e->s3n + 128 > e->s3cap) { size_t nc = e->s3cap * 2; uint8_t *nb = xmalloc(nc); memcpy(nb, e->s3, e->s3n); free(e->s3); e->s3 = nb; e->s3cap = nc; }
-            gather_blk(e->tY, e->tU, e->tV, b, S);
-            for (r = 0; r < 8; r++) {
-                const uint8_t *yr = S + ((r >> 2) * 2) * 16 + (r & 3) * 4, *ur = S + 64 + (r >> 2) * 16 + (r & 3) * 4, *vr = S + 96 + (r >> 2) * 16 + (r & 3) * 4;
-                uint8_t *o = e->s3 + e->s3n + 16 * r;
-                for (x = 0; x < 4; x++) {
-                    int ly = 2 * x; /* luma column 2x, 2x+1 */
-                    o[4 * x + 0] = ly < 4 ? yr[ly] : yr[16 + ly - 4];
-                    o[4 * x + 1] = ur[x];
-                    o[4 * x + 2] = ly + 1 < 4 ? yr[ly + 1] : yr[16 + ly + 1 - 4];
-                    o[4 * x + 3] = vr[x];
-                }
-            }
-            e->s3n += 128;
-        }
+        if (m == RAW) s3_put_raw(e, b);
         if (d->cbp) {
             int sb, pos;
             for (sb = 0; sb < 8; sb++) if (d->cbp & (1 << sb)) {
@@ -1234,7 +1353,7 @@ static void write_stream(rnv2enc *e, int qp) {
     }
     if (run) bw_ue(&e->w0, (uint32_t)run);
     bw_flush(&e->w0); bw_flush(&e->w1); bw_flush(&e->w2);
-    if (r3) while ((24 + e->w0.n + e->w1.n + e->w2.n) & 3) { if (e->w2.n + 1 > e->w2.cap) bw_grow(&e->w2); e->w2.buf[e->w2.n++] = 0; } /* stream 3 starts word aligned: the masks are read as words */
+    if (r3) while ((24 + e->w0.n + e->w1.n + e->w2.n) & 3) { if (e->w2.n + 1 > e->w2.cap) bw_grow(&e->w2); e->w2.buf[e->w2.n++] = 0; } /* stream 3 starts word aligned */
     {
         size_t n = 24 + e->w0.n + e->w1.n + e->w2.n + e->s3n; uint8_t *o; size_t l[4]; int i;
         if (n > e->ocap) { free(e->obuf); e->ocap = n * 2; e->obuf = xmalloc(e->ocap); }
@@ -1264,7 +1383,7 @@ void rnv2enc_default_params(rnv2enc_params *p) {
     p->link_cap = 0; p->adapt = 1; p->nlevels = 12; p->lam_lo = 0.0025; p->lam_x = 0.01; p->kappa_lo = 16; p->thr_lo = 0; p->fill_target = 0.25; p->hyst = 0.85; p->dwell = 4; p->pin_level = -1;
     p->max_tries = 12; p->threads = 1; p->static_skip = 1; p->simd = 1; p->me_level = 2; p->me_win_thr = 0; p->me_win_max = 1024; p->rt_rc = 1; p->prune = 3; p->qp_pred = 1;
     p->lag_target = 0.5; p->refine_static = 1; p->max_frame = 1.5; p->stale_d = 6000; p->stale_w = 0; p->burst_probe = 1; p->mu_relax = 1; p->qp_drop = 4; p->fast_refine = 1; p->dither = 0; p->dither_range = 24;
-    p->rc_tol = 0.88; p->btc_lmin = 0.02; p->fill_gap = 1; p->prune_nact = 1200; p->prune_r = 1.5; p->smooth = 0; p->src_mean = 48; p->pw_max = 3; p->btc_gate = 5; p->fill_pen = 2.0; p->r3 = 1; p->src_dead = 3; p->glass_dead = 1; p->lat_q4 = 2; p->lat_q2a = 2; p->lat_q2b = 3; p->lat_q4c = 3; p->lat_sharp = 0; p->rc_gamma = 1.0; p->sf_budget = 0; p->trim_ratio = 1.35; p->spill_qp = 18; p->spill_sf = 2; p->spill_gap = 30; p->spill_carry = 1; p->trim_max = 3; p->spill_cyc = 1; p->nu_relax = 0; p->nu_relax_thr = 0.94; p->nu_relax_n = 3; p->nbuf = 3;
+    p->rc_tol = 0.88; p->btc_lmin = 0.02; p->fill_gap = 1; p->prune_nact = 1200; p->prune_r = 1.5; p->smooth = 0; p->src_mean = 48; p->pw_max = 3; p->btc_gate = 5; p->fill_pen = 2.0; p->r3 = 1; p->src_dead = 3; p->glass_dead = 1; p->lat_q4 = 2; p->lat_q2a = 2; p->lat_q2b = 3; p->lat_q4c = 3; p->lat_sharp = 0; p->rc_gamma = 1.0; p->sf_budget = 0; p->trim_ratio = 1.35; p->spill_qp = 18; p->spill_sf = 2; p->spill_gap = 30; p->spill_carry = 1; p->trim_max = 3; p->spill_cyc = 1; p->nu_relax = 0.5; p->nu_relax_thr = 0.90; p->nu_relax_n = 3; p->nbuf = 3;
 }
 
 static void set_level(rnv2enc *e, int L);
@@ -1272,12 +1391,12 @@ static void set_level(rnv2enc *e, int L);
 void rnv2enc_force_key(rnv2enc *e) {
     int i;
     memset(e->R[0][0], 0, W * H); memset(e->R[0][1], 128, CW * H); memset(e->R[0][2], 128, CW * H);
-    for (i = 0; i < 3; i++) { memset(e->HP[0][i], 0, W * H); memset(e->HP[1][i], 128, CW * H); memset(e->HP[2][i], 128, CW * H); } /* half-pel planes of black: the old ones must not survive the key */
+    if (e->HP[0][0]) for (i = 0; i < 3; i++) { memset(e->HP[0][i], 0, W * H); memset(e->HP[1][i], 128, CW * H); memset(e->HP[2][i], 128, CW * H); } /* half-pel planes of black */
     e->rb = 0; e->first = 1; memset(e->prevmode, INTRA, NB); memset(e->cpage, 0, NB); memset(e->prev_mv, 0, sizeof e->prev_mv); memset(e->clean, 0, NB);
 }
 
 rnv2enc *rnv2enc_create(const rnv2enc_params *p) {
-    rnv2enc *e = calloc(1, sizeof *e); int i, c;
+    rnv2enc *e = calloc(1, sizeof *e); int i, c, need_hp = 1;
     static int inited;
     if (!e) return NULL;
     if (!inited) { rnv2_csc_init(); canon(COEF_LEN, 416, COEF_CODE); canon(CBPL_LEN, 16, CBPL_CODE); canon(CBPC_LEN, 16, CBPC_CODE); inited = 1; }
@@ -1285,6 +1404,9 @@ rnv2enc *rnv2enc_create(const rnv2enc_params *p) {
     e->k = &rnv2_kern_scalar;
 #ifdef RNV2_HAVE_NEON
     if (p->simd) e->k = &rnv2_kern_neon;
+#endif
+#ifdef __ARM_NEON
+    if (p->simd) need_hp = 0; /* NEON me_cost and mc_pred compute half-pel inline from R[0] */
 #endif
     e->nlev = p->adapt && p->nlevels > 1 ? (p->nlevels > 64 ? 64 : p->nlevels) : 1;
     if (p->link_cap > 0) e->p.rate = p->link_cap;
@@ -1295,21 +1417,22 @@ rnv2enc *rnv2enc_create(const rnv2enc_params *p) {
     set_level(e, e->lvl);
     atomic_init(&e->pend_cap, 0.0);
     e->tY = xmalloc(W * H); e->tU = xmalloc(CW * H); e->tV = xmalloc(CW * H);
-    e->refrgb = xmalloc(W * H * 3); e->drgb = xmalloc(W * H * 3);
-    for (i = 0; i < 2; i++) { e->R[i][0] = xmalloc(W * H); e->R[i][1] = xmalloc(CW * H); e->R[i][2] = xmalloc(CW * H); }
-    for (c = 0; c < 3; c++) for (i = 0; i < 3; i++) e->HP[c][i] = xmalloc(c ? CW * H : W * H);
-    memset(e->R[0][0], 0, W * H); memset(e->R[0][1], 128, CW * H); memset(e->R[0][2], 128, CW * H);
+    e->refrgb = xmalloc(W * H * 3);
+    /* 16-byte tail pad on R[0] allows NEON 8-byte loads in gather_c_hp on the bottom-right block */
+    e->R[0][0] = xmalloc(W * H + 16); e->R[0][1] = xmalloc(CW * H + 16); e->R[0][2] = xmalloc(CW * H + 16);
+    if (need_hp) for (c = 0; c < 3; c++) for (i = 0; i < 3; i++) e->HP[c][i] = xmalloc(c ? CW * H : W * H);
+    memset(e->R[0][0], 0, W * H + 16); memset(e->R[0][1], 128, CW * H + 16); memset(e->R[0][2], 128, CW * H + 16);
     e->rb = 0; e->first = 1; memset(e->hdirty, 1, BH);
     for (i = 0; i < BH; i++) { e->hx0[i] = 0; e->hx1[i] = W; }
     e->G = xmalloc(sizeof(gme_t));
     for (i = 0; i < 52; i++) { qtab(e, i, 0); qtab(e, i, 1); } /* build all quantiser tables up front (no first-use stalls) */
     e->rec = xmalloc(128 * NB); e->L = xmalloc(sizeof(latgrid)); e->q4 = p->lat_q4; e->q2a = p->lat_q2a; e->q2b = p->lat_q2b; e->q4c = p->lat_q4c; e->lamp = 1.0; e->mup = 0; e->rslope = -0.6;
     e->dc = xmalloc(sizeof(blkdc) * NB); e->dcp = xmalloc(sizeof(dcand) * NB * 3);
-    e->bs = xmalloc(sizeof(blkstat) * NB); e->bs2 = xmalloc(sizeof(blkstat) * NB); e->bs2_cls = -1; e->bd = xmalloc(sizeof(blkdec) * NB); e->bd2 = xmalloc(sizeof(blkdec) * NB); e->bd3 = xmalloc(sizeof(blkdec) * NB);
+    e->bs = xmalloc(sizeof(blkstat) * NB); e->bd = xmalloc(sizeof(blkdec) * NB); e->bd2 = xmalloc(sizeof(blkdec) * NB); e->bd3 = xmalloc(sizeof(blkdec) * NB);
     memset(e->prevmode, INTRA, NB); memset(e->cpage, 0, NB); memset(e->prev_mv, 0, sizeof e->prev_mv);
-    e->rate_pf = e->p.rate / p->fps; e->buf = p->buf_frames * e->p.rate / p->fps; e->fill = 0; e->qp = p->qp_min; e->mu = p->mu_min; e->pend_dt = -1; e->dtf = 1; e->since_spill = 1 << 20;
+    e->rate_pf = e->p.rate / p->fps; e->buf = p->buf_frames * e->p.rate / p->fps; e->fill = 0; e->fill_pre = 0; e->fill_init = 0; e->qp = p->qp_min; e->mu = p->mu_min; e->pend_dt = -1; e->dtf = 1; e->since_spill = 1 << 20;
     e->w2.cap = 0; e->s3cap = 1 << 20; e->s3 = xmalloc(e->s3cap); e->ocap = 1 << 21; e->obuf = xmalloc(e->ocap);
-    run_jobs(e, job_halfpel, 3 * BH);
+    if (need_hp) run_jobs(e, job_halfpel, 3 * BH);
     e->nth = p->threads < 1 ? 1 : p->threads > 16 ? 16 : p->threads;
     pthread_mutex_init(&e->m, NULL); pthread_cond_init(&e->cv, NULL); pthread_cond_init(&e->cvdone, NULL);
     for (i = 1; i < e->nth; i++) pthread_create(&e->th[i], NULL, worker, e);
@@ -1321,11 +1444,14 @@ void rnv2enc_destroy(rnv2enc *e) {
     if (!e) return;
     pthread_mutex_lock(&e->m); e->quit = 1; pthread_cond_broadcast(&e->cv); pthread_mutex_unlock(&e->m);
     for (i = 1; i < e->nth; i++) pthread_join(e->th[i], NULL);
-    free(e->tY); free(e->tU); free(e->tV); free(e->refrgb); free(e->drgb);
+    pthread_mutex_destroy(&e->m); pthread_cond_destroy(&e->cv); pthread_cond_destroy(&e->cvdone);
+    free(e->tY); free(e->tU); free(e->tV); free(e->refrgb);
     for (i = 0; i < 2; i++) for (c = 0; c < 3; c++) free(e->R[i][c]);
     for (c = 0; c < 3; c++) for (i = 0; i < 3; i++) free(e->HP[c][i]);
     for (i = 0; i < 52; i++) { free(e->qt[i][0]); free(e->qt[i][1]); }
-    free(e->L); free(e->G); free(e->rec); free(e->bs); free(e->dc); free(e->dcp); free(e->bs2); free(e->bd); free(e->w0.buf); free(e->w1.buf); free(e->w2.buf); free(e->s3); free(e->obuf);
+    free(e->L); free(e->G); free(e->rec); free(e->bs); free(e->dc); free(e->dcp);
+    free(e->bd); free(e->bd2); free(e->bd3); free(e->fillc);
+    free(e->w0.buf); free(e->w1.buf); free(e->w2.buf); free(e->s3); free(e->obuf);
     free(e);
 }
 
@@ -1343,12 +1469,6 @@ static void set_level(rnv2enc *e, int L) {
     e->lamk = lo * pow(p->lam_k / lo, (double)(L - 1) / (N - 2));
     e->kappa16 = (int)lrint(p->kappa * 16); e->thr = (int)lrint(p->thr);
 }
-/* lambda of ladder level L >= 1 (levels >= 1 share kappa / thr, hence the cached block analysis: only the decision is redone) */
-static void set_lam(rnv2enc *e, int L) {
-    double st = QSTEP2[e->cqp];
-    set_level(e, L);
-    e->lam = e->lamk * (st > 2 ? st : 2) * (st > 2 ? st : 2);
-}
 static void set_cap(rnv2enc *e, double cap) {
     e->p.rate = cap; e->rate_pf = cap / e->p.fps; e->buf = e->p.buf_frames * cap / e->p.fps;
     if (e->fill > e->buf) e->fill = e->buf; /* the streamer owns whatever was already queued beyond the new bucket */
@@ -1363,18 +1483,18 @@ static void set_qp(rnv2enc *e, int qp) {
 
 int rnv2enc_encode(rnv2enc *e, const uint8_t *pix, int stride, enum rnv2_fmt fmt, const rnv2_rect *dmg, int ndmg,
                    const uint8_t **out, size_t *outlen, rnv2enc_info *info) {
-    double t0 = now_ms(), t1, t2, t3, ta = 0, td = 0, t5, t6, cap, soft, mu, cyc = 0; size_t n = 0; int qp, tries = 0, aqp = -1, b, i, nana = 0, rtok = 0, ad, Lprev, acls = -1, want0;
-    int Lprev0 = e->lvl; double alw = 0, hard0 = 0; int hint = -1, evs = 0, keytry0 = 0;
-    int bm = 0, spill = 0, trims = 0, resoft = 0, nact1 = 0; double C = 0, cb = e->p.cyc_budget, n_pre = 0, alim = 1e18;
-    e->bs2_cls = -1;
+    double t0 = now_ms(), t1, t2, t3, ta = 0, td = 0, t5, t6, mu, cyc = 0; size_t n = 0; int qp, tries = 0, b, i, nana = 0, evs = 0;
+    int spill = 0, trims = 0, resoft = 0, nact1 = 0; double C = 0, cb = e->p.cyc_budget;
     if (info) memset(info, 0, sizeof *info);
     { double c = atomic_exchange(&e->pend_cap, 0.0); if (c > 0 && c != e->p.rate) set_cap(e, c); }
-    if (e->pend_dt >= 0) { /* the fill already drained one 1/fps after the last frame: correct it to the time that really passed.  The bucket bounds both ways: idle time is not banked below empty */
-        e->fill -= (e->pend_dt - 1.0 / e->p.fps) * e->p.rate; if (e->fill < 0) e->fill = 0; if (e->fill > e->buf) e->fill = e->buf;
-        /* the share of the link one frame may plan on follows the source: at 30 fps a frame has two ticks of link.  Smoothed over about 10 frames; never under one tick, never over the bucket */
-        { double tk = e->pend_dt * e->p.fps; if (tk < 1) tk = 1; if (tk > e->p.buf_frames) tk = e->p.buf_frames; e->dtf += 0.1 * (tk - e->dtf); }
-        e->pend_dt = -1;
+    if (e->fill_init) { /* exact leaky-bucket drain over the true elapsed interval (avoids phantom fill when wall dt < 1/fps after a quiet frame) */
+        double dt = e->pend_dt >= 0 ? e->pend_dt : 1.0 / e->p.fps;
+        e->fill = e->fill_pre - dt * e->p.rate;
+        if (e->fill < 0) e->fill = 0;
+        if (e->fill > e->buf) e->fill = e->buf;
+        if (e->pend_dt >= 0) { double tk = e->pend_dt * e->p.fps; if (tk < 1) tk = 1; if (tk > e->p.buf_frames) tk = e->p.buf_frames; e->dtf += 0.1 * (tk - e->dtf); }
     }
+    e->pend_dt = -1;
     e->cur = pix; e->curstride = stride; e->fmt = fmt;
     if (ndmg < 0) memset(e->damaged, 1, NB);
     else {
@@ -1411,8 +1531,13 @@ int rnv2enc_encode(rnv2enc *e, const uint8_t *pix, int stride, enum rnv2_fmt fmt
         { int nch = 0; for (b = 0; b < NB; b++) nch += e->changed[b]; global_motion(e, nch); }
         t2 = now_ms();
         run_w(e, job_me_init, BH, e->nact, 64);
-        for (e->pass = 0; e->pass <= (e->p.me_level >= 1 ? 1 : 0); e->pass++) run_w(e, job_me_pass, BH, e->nact, 64);
-        if (e->pass & 1) memcpy(e->mv0, e->mv1, sizeof e->mv0); /* final field in mv0 */
+        if (e->p.me_level == 2) {
+            e->pass = 1; run_w(e, job_me_pass, BH, e->nact, 64);
+            memcpy(e->mv0, e->mv1, sizeof e->mv0);
+        } else {
+            for (e->pass = 0; e->pass <= (e->p.me_level >= 1 ? 1 : 0); e->pass++) run_w(e, job_me_pass, BH, e->nact, 64);
+            if (e->pass & 1) memcpy(e->mv0, e->mv1, sizeof e->mv0); /* final field in mv0 */
+        }
     }
     t3 = now_ms();
     e->n_forced = NB - e->nact; e->n_search = 0;
@@ -1425,12 +1550,30 @@ int rnv2enc_encode(rnv2enc *e, const uint8_t *pix, int stride, enum rnv2_fmt fmt
         C = e->p.sf_budget > 0 ? e->p.sf_budget - 64 : 1e12;
         T = rp + (e->p.lag_target * e->buf - e->fill) * 0.35; if (T < 0.7 * rp) T = 0.7 * rp; if (T > C) T = C;
         e->burst = e->nact > 2 * e->nprev_act + 512; lam = e->lamp; if (e->burst && e->lamb > lam) lam = e->lamb; /* a sudden burst is like the last one, not like the quiet frame before it */
-        e->lamp = lam; /* the analysis prunes against this */
+        /* If active blocks dropped sharply after a burst, scale down the residual gate and qp seed so settling frames don't prune away sharpening residuals */
+        e->lam_res = lam; e->nu_res = e->mup;
+        if (!e->burst && e->nprev_act > 0 && e->nact < e->nprev_act) {
+            double r_ = (double)e->nact / (double)e->nprev_act;
+            e->lam_res = lam * r_ * r_;
+            if (e->nact < 2500) e->nu_res = 0;
+            if (r_ < 0.5) lam = e->lam_res > LMIN ? e->lam_res : LMIN;
+        }
+        e->lamp = lam;
         /* qp of the residual candidates follows lambda (RD slope of a uniform quantiser), one analysis per frame */
-        { double st_ = sqrt(lam / (e->p.lam_k > 0 ? e->p.lam_k : 0.04)); qp = 0; while (qp < e->p.qp_max && QSTEP2[qp] < st_) qp++; if (qp < e->qp - e->p.qp_drop) qp = e->qp - e->p.qp_drop; if (qp < e->p.qp_min) qp = e->p.qp_min; }
+        { double st_ = sqrt(lam / (e->p.lam_k > 0 ? e->p.lam_k : 0.04)); int qdrop = (!e->burst && e->nprev_act > 0 && e->nact * 2 < e->nprev_act) ? e->p.qp_drop * 2 : e->p.qp_drop;
+          qp = 0; while (qp < e->p.qp_max && QSTEP2[qp] < st_) qp++; if (qp < e->qp - qdrop) qp = e->qp - qdrop; if (qp < e->p.qp_min) qp = e->p.qp_min; }
         e->lvl = e->nlev - 1; set_level(e, e->lvl); set_qp(e, qp);
         e->lat_ok = 0;
-        if (e->p.r3) { int any = e->key; for (b = 0; b < NB && !any; b++) any = e->changed[b]; if (any || !e->lat_valid) { run_w(e, job_lat_filter, 3, e->nact, 256); run_w(e, job_lat_quant, 4, e->nact, 256); e->lat_valid = 1; } e->lat_ok = 1; }
+        if (e->p.r3) {
+            int any = e->key; for (b = 0; b < NB && !any; b++) any = e->changed[b];
+            if (any || !e->lat_valid) {
+                run_w(e, job_lat_f2, 6, e->nact, 256);
+                lat_finish_y(e);
+                run_w(e, job_lat_quant, 4, e->nact, 256);
+                e->lat_valid = 1;
+            }
+            e->lat_ok = 1;
+        }
         { /* the block analysis has two steps: the sample decides this frame's lambda, and the expensive candidates of all other blocks are gated against it */
             double t_ = now_ms(), rat_ = e->szrat > 0 ? e->szrat : 1.05;
             run_w(e, job_analyse, BH, e->nact, 64); nana++;
@@ -1486,12 +1629,12 @@ int rnv2enc_encode(rnv2enc *e, const uint8_t *pix, int stride, enum rnv2_fmt fmt
               }
               { /* nu for the cycles: only as far as this frame needs, the controller below carries it to the next frame */
                   int its;
-                  if (nu <= 0) nu = lam * 0.002;
+                  if (nu <= 0) nu = lam * 0.002 > 0.02 ? lam * 0.002 : 0.02;
                   for (its = 0; its < 5 && fc > cb; its++) { double r = fc / cb; r = r * r; nu *= r > 1.2 ? r : 1.2; FEVAL(lam); }
               }
           }
-          if (!resoft && !e->key && !e->burst && e->nsact < nact1 && (lam > GATE_REDO * e->lam_est || lam < e->lam_est / GATE_REDO)) { /* the sample was wrong by a lot, and the gates with it */
-              double t_ = now_ms(); resoft = 1; e->lam_gate = GATE_LAM * lam; e->nu_gate = GATE_LAM * nu; e->lam_est = lam;
+          if (!resoft && !e->key && !e->burst && e->nsact < nact1 && (lam > GATE_REDO * e->lam_est || lam < e->lam_est / GATE_REDO || (e->nu_est > 0.05 && nu < e->nu_est * 0.5))) { /* the sample was wrong by a lot (in lam or nu), and the gates with it */
+              double t_ = now_ms(); resoft = 1; e->lam_gate = GATE_LAM * lam; e->nu_gate = GATE_LAM * nu; e->lam_est = lam; e->nu_est = nu;
               run_w(e, job_soft1, BH, nact1 - e->nsact, 64); ta += now_ms() - t_;
               goto research;
           }
@@ -1504,8 +1647,12 @@ int rnv2enc_encode(rnv2enc *e, const uint8_t *pix, int stride, enum rnv2_fmt fmt
               if ((double)n > T || cyc > cb) { lam = keep; FEVAL(lam); frame_size(e, &n, &cyc); }
           }
           for (it = 0; it < 6 && (double)n > T; it++) { double f = (double)n / T; lam *= pow(f, 1.5) * 1.03; FEVAL(lam); frame_size(e, &n, &cyc); }
-          for (it = 0; it < 12 && cyc > cb; it++) { nu *= 1.3; FEVAL(lam); frame_size(e, &n, &cyc); }
-          for (it = 0; it < 24 && (cyc > cb || (double)n > C); it++) { nu *= 1.3; lam *= 1.3; FEVAL(lam); frame_size(e, &n, &cyc); }
+          for (it = 0; it < 12 && cyc > cb; it++) { if (nu <= 0) nu = 0.02; nu *= 1.3; FEVAL(lam); frame_size(e, &n, &cyc); }
+          for (it = 0; it < 24 && (cyc > cb || (double)n > C); it++) {
+              if (cyc > cb) { if (nu <= 0) nu = 0.02; nu *= 1.3; }
+              if ((double)n > C) lam *= 1.3;
+              FEVAL(lam); frame_size(e, &n, &cyc);
+          }
           /* Fill.  Frame size has cliffs in lambda: many similar blocks change mode at once, so the search can end well under the target with bytes the picture could use.
            * Take the decisions at a lower lambda, and move blocks over to them one by one, best distortion gain per bit first, until the frame is full */
           if (e->p.fill_gap && (double)n < 0.97 * T && lam > LMIN && cyc < cb) {
@@ -1543,14 +1690,16 @@ int rnv2enc_encode(rnv2enc *e, const uint8_t *pix, int stride, enum rnv2_fmt fmt
           e->mup = nu; e->lamp = lam; mu = e->cmu; if (e->nact >= 3000 && (double)n > 0.7 * T) e->lamb = lam; /* an active frame that did not fill says nothing about the next burst */
           td += now_ms() - tt; }
         tries = evs;
-        e->fill = e->fill + (double)n - rp; if (e->fill < 0) e->fill = 0; if (e->fill > e->buf) e->fill = e->buf;
+        e->fill_pre = e->fill + (double)n; if (e->fill_pre > e->buf + rp) e->fill_pre = e->buf + rp; e->fill_init = 1;
+        e->fill = e->fill_pre - rp; if (e->fill < 0) e->fill = 0; if (e->fill > e->buf) e->fill = e->buf;
         e->lastn = (double)n; e->qp = qp; e->alvl = e->lvl;
     }
     t5 = now_ms();
     run_w(e, job_commit, BH, e->ncoded, 64);
     run_w(e, job_scatter, BH, e->ncoded, 256);
     e->wqp = qp;
-    run_w(e, job_post, 1 + 3 * BH, e->ncoded, 128); /* serial bitstream write overlapped with the half-pel planes of the new reference */
+    if (e->HP[0][0]) run_w(e, job_post, 1 + 3 * BH, e->ncoded, 128); /* serial bitstream write overlapped with half-pel planes (scalar path) */
+    else write_stream(e, qp); /* NEON computes half-pel inline: no HP planes to update */
     t6 = now_ms();
     for (b = 0; b < NB; b++) {
         int m = e->bd[b].mode;
