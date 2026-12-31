@@ -2,7 +2,7 @@
 
 Experimental: audio and video for an Audi RNS-E (SH7773 "193PU" head unit) delivered through its SD card slot.
 A Teensy 4.1 pretends to be an SD card; a program on the RNS-E reads A/V "superframes" from it, decodes them and drives the screen
-and the audio sink on the TV source. Full 48khz 16bit audio uncompressed, compressed 480p60 with custom encoder RNSV3
+and the audio sink on the TV source. Full 44.1khz 16bit audio uncompressed, compressed 480p60 with custom encoder RNSV3
 
 
 ## Hardware
